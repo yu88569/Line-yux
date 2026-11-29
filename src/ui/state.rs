@@ -126,6 +126,7 @@ pub(super) struct AppState {
     pub call_btn: gtk::Button,
     pub video_call_btn: gtk::Button,
     pub mute_btn: gtk::Button,
+    pub notes_btn: gtk::Button,
     pub chat_header_stack: gtk::Stack,
     pub share_select_back: gtk::Button,
     pub share_select_title: gtk::Label,
@@ -173,6 +174,7 @@ pub(super) struct AppState {
     pub media_ready_paths: Rc<RefCell<HashMap<String, String>>>,
     pub chat_media: Rc<RefCell<Vec<MessageInfo>>>,
     pub chat_media_viewers: Rc<RefCell<Vec<super::chat_media_viewer::ChatMediaViewer>>>,
+    pub note_windows: Rc<RefCell<Vec<Rc<super::notes::NotesSession>>>>,
 }
 
 #[derive(Debug, Clone)]
@@ -248,5 +250,47 @@ pub(super) enum Pending {
     ShareSend {
         batch_id: u64,
         chat_mid: String,
+    },
+    NoteList {
+        session: std::rc::Weak<super::notes::NotesSession>,
+        chat_mid: String,
+        request_gen: u64,
+        append: bool,
+    },
+    NoteGet {
+        session: std::rc::Weak<super::notes::NotesSession>,
+        chat_mid: String,
+        note_id: String,
+        request_gen: u64,
+    },
+    NoteCreate {
+        session: std::rc::Weak<super::notes::NotesSession>,
+        chat_mid: String,
+        write_gen: u64,
+    },
+    NoteUpdate {
+        session: std::rc::Weak<super::notes::NotesSession>,
+        chat_mid: String,
+        note_id: String,
+        write_gen: u64,
+    },
+    NoteDelete {
+        session: std::rc::Weak<super::notes::NotesSession>,
+        chat_mid: String,
+        note_id: String,
+        write_gen: u64,
+    },
+    NoteComments {
+        session: std::rc::Weak<super::notes::NotesSession>,
+        chat_mid: String,
+        note_id: String,
+        request_gen: u64,
+        append: bool,
+    },
+    NoteCommentCreate {
+        session: std::rc::Weak<super::notes::NotesSession>,
+        chat_mid: String,
+        note_id: String,
+        write_gen: u64,
     },
 }

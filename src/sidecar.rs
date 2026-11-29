@@ -529,6 +529,62 @@ impl Sidecar {
         self.request("add_friend", Some(json!({ "userid": userid })))
     }
 
+    pub fn list_notes(&self, chat_mid: &str, cursor: Option<&str>) -> Result<u64> {
+        let mut params = json!({ "chatMid": chat_mid });
+        if let Some(c) = cursor.filter(|s| !s.is_empty()) {
+            params["cursor"] = json!(c);
+        }
+        self.request("list_notes", Some(params))
+    }
+
+    pub fn get_note(&self, chat_mid: &str, note_id: &str) -> Result<u64> {
+        self.request(
+            "get_note",
+            Some(json!({ "chatMid": chat_mid, "noteId": note_id })),
+        )
+    }
+
+    pub fn create_note(&self, chat_mid: &str, text: &str) -> Result<u64> {
+        self.request(
+            "create_note",
+            Some(json!({ "chatMid": chat_mid, "text": text })),
+        )
+    }
+
+    pub fn update_note(&self, chat_mid: &str, note_id: &str, text: &str) -> Result<u64> {
+        self.request(
+            "update_note",
+            Some(json!({ "chatMid": chat_mid, "noteId": note_id, "text": text })),
+        )
+    }
+
+    pub fn delete_note(&self, chat_mid: &str, note_id: &str) -> Result<u64> {
+        self.request(
+            "delete_note",
+            Some(json!({ "chatMid": chat_mid, "noteId": note_id })),
+        )
+    }
+
+    pub fn list_note_comments(
+        &self,
+        chat_mid: &str,
+        note_id: &str,
+        cursor: Option<&str>,
+    ) -> Result<u64> {
+        let mut params = json!({ "chatMid": chat_mid, "noteId": note_id });
+        if let Some(c) = cursor.filter(|s| !s.is_empty()) {
+            params["cursor"] = json!(c);
+        }
+        self.request("list_note_comments", Some(params))
+    }
+
+    pub fn create_note_comment(&self, chat_mid: &str, note_id: &str, text: &str) -> Result<u64> {
+        self.request(
+            "create_note_comment",
+            Some(json!({ "chatMid": chat_mid, "noteId": note_id, "text": text })),
+        )
+    }
+
     pub fn logout(&self) -> Result<u64> {
         self.request("logout", None)
     }

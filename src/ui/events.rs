@@ -78,6 +78,7 @@ pub(super) fn handle_event(state: &AppState, ev: ProtocolEvent) {
             restore_attachment_requests(state);
             locations::fail_pending_locations(state);
             message_share::fail_pending_shares(state);
+            notes::fail_pending_notes(state);
             *state.session_ready.borrow_mut() = false;
             hide_upload_progress(state);
             tracing::warn!(attempt, retry_in_ms, %error, "session restore retrying");
@@ -102,6 +103,7 @@ pub(super) fn handle_event(state: &AppState, ev: ProtocolEvent) {
             restore_attachment_requests(state);
             locations::fail_pending_locations(state);
             message_share::fail_pending_shares(state);
+            notes::fail_pending_notes(state);
             *state.session_ready.borrow_mut() = false;
             hide_upload_progress(state);
             if should_preserve_shell_on_session_failure(reason, saved_auth_exists(&state.data_dir))
@@ -642,6 +644,110 @@ pub(super) fn handle_event(state: &AppState, ev: ProtocolEvent) {
                         );
                         return;
                     }
+                    Some(Pending::NoteList {
+                        session,
+                        chat_mid,
+                        request_gen,
+                        append,
+                    }) => {
+                        notes::list_failed(
+                            session,
+                            chat_mid,
+                            *request_gen,
+                            *append,
+                            error.as_deref().unwrap_or("request failed"),
+                        );
+                        return;
+                    }
+                    Some(Pending::NoteGet {
+                        session,
+                        chat_mid,
+                        note_id,
+                        request_gen,
+                    }) => {
+                        notes::detail_failed(
+                            session,
+                            chat_mid,
+                            note_id,
+                            *request_gen,
+                            error.as_deref().unwrap_or("request failed"),
+                        );
+                        return;
+                    }
+                    Some(Pending::NoteCreate {
+                        session,
+                        chat_mid,
+                        write_gen,
+                    }) => {
+                        notes::editor_write_failed(
+                            session,
+                            chat_mid,
+                            *write_gen,
+                            error.as_deref().unwrap_or("request failed"),
+                        );
+                        return;
+                    }
+                    Some(Pending::NoteUpdate {
+                        session,
+                        chat_mid,
+                        write_gen,
+                        ..
+                    }) => {
+                        notes::editor_write_failed(
+                            session,
+                            chat_mid,
+                            *write_gen,
+                            error.as_deref().unwrap_or("request failed"),
+                        );
+                        return;
+                    }
+                    Some(Pending::NoteDelete {
+                        session,
+                        chat_mid,
+                        note_id,
+                        write_gen,
+                    }) => {
+                        notes::delete_failed(
+                            session,
+                            chat_mid,
+                            note_id,
+                            *write_gen,
+                            error.as_deref().unwrap_or("request failed"),
+                        );
+                        return;
+                    }
+                    Some(Pending::NoteComments {
+                        session,
+                        chat_mid,
+                        note_id,
+                        request_gen,
+                        append,
+                    }) => {
+                        notes::comments_failed(
+                            session,
+                            chat_mid,
+                            note_id,
+                            *request_gen,
+                            *append,
+                            error.as_deref().unwrap_or("request failed"),
+                        );
+                        return;
+                    }
+                    Some(Pending::NoteCommentCreate {
+                        session,
+                        chat_mid,
+                        note_id,
+                        write_gen,
+                    }) => {
+                        notes::comment_create_failed(
+                            session,
+                            chat_mid,
+                            note_id,
+                            *write_gen,
+                            error.as_deref().unwrap_or("request failed"),
+                        );
+                        return;
+                    }
                     _ => {}
                 }
                 if matches!(pending, Some(Pending::Login)) && *state.restarting.borrow() {
@@ -869,6 +975,71 @@ pub(super) fn handle_event(state: &AppState, ev: ProtocolEvent) {
                 }
                 Some(Pending::ShareSend { batch_id, chat_mid }) => {
                     message_share::on_item_sent(state, batch_id, &chat_mid, &result);
+                }
+                Some(Pending::NoteList {
+                    session,
+                    chat_mid,
+                    request_gen,
+                    append,
+                }) => {
+                    notes::list_ready(state, &session, &chat_mid, request_gen, append, result);
+                }
+                Some(Pending::NoteGet {
+                    session,
+                    chat_mid,
+                    note_id,
+                    request_gen,
+                }) => {
+                    notes::detail_ready(&session, &chat_mid, &note_id, request_gen, result);
+                }
+                Some(Pending::NoteCreate {
+                    session,
+                    chat_mid,
+                    write_gen,
+                }) => {
+                    notes::create_ready(state, &session, &chat_mid, write_gen, result);
+                }
+                Some(Pending::NoteUpdate {
+                    session,
+                    chat_mid,
+                    note_id,
+                    write_gen,
+                }) => {
+                    notes::update_ready(state, &session, &chat_mid, &note_id, write_gen, result);
+                }
+                Some(Pending::NoteDelete {
+                    session,
+                    chat_mid,
+                    note_id,
+                    write_gen,
+                }) => {
+                    notes::delete_ready(state, &session, &chat_mid, &note_id, write_gen);
+                }
+                Some(Pending::NoteComments {
+                    session,
+                    chat_mid,
+                    note_id,
+                    request_gen,
+                    append,
+                }) => {
+                    notes::comments_ready(
+                        &session,
+                        &chat_mid,
+                        &note_id,
+                        request_gen,
+                        append,
+                        result,
+                    );
+                }
+                Some(Pending::NoteCommentCreate {
+                    session,
+                    chat_mid,
+                    note_id,
+                    write_gen,
+                }) => {
+                    notes::comment_create_ready(
+                        state, &session, &chat_mid, &note_id, write_gen, result,
+                    );
                 }
                 Some(Pending::DownloadMedia {
                     action,

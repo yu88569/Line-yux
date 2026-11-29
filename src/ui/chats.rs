@@ -765,6 +765,7 @@ pub(super) fn set_chat_hidden(state: &AppState, mid: &str, hidden: bool) {
         clear_messages(state);
         set_msg_state(state, "idle", None);
         state.mute_btn.set_sensitive(false);
+        state.notes_btn.set_sensitive(false);
         refresh_call_controls(state);
         sync_discord_rpc(state);
     }

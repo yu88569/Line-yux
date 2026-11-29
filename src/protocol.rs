@@ -102,6 +102,130 @@ pub struct AlbumPage {
     #[serde(rename = "nextCursor")]
     pub next_cursor: Option<String>,
 }
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct NoteAttachments {
+    #[serde(default)]
+    pub photo_count: u32,
+    #[serde(default)]
+    pub video_count: u32,
+    #[serde(default)]
+    pub sticker_count: u32,
+    #[serde(default)]
+    pub location_count: u32,
+    #[serde(default)]
+    pub has_link_preview: bool,
+    #[serde(default)]
+    pub link_title: Option<String>,
+    #[serde(default)]
+    pub link_url: Option<String>,
+    #[serde(default)]
+    pub has_other_rich_content: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct NoteItem {
+    pub id: String,
+    pub chat_mid: String,
+    #[serde(default)]
+    pub home_id: String,
+    #[serde(default)]
+    pub author_mid: Option<String>,
+    #[serde(default)]
+    pub author_name: String,
+    #[serde(default)]
+    pub is_mine: bool,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub created_time: i64,
+    #[serde(default)]
+    pub updated_time: i64,
+    #[serde(default)]
+    pub like_count: u32,
+    #[serde(default)]
+    pub comment_count: u32,
+    #[serde(default)]
+    pub liked: bool,
+    #[serde(default = "default_true")]
+    pub allow_comment: bool,
+    #[serde(default)]
+    pub attachments: NoteAttachments,
+    #[serde(default)]
+    pub editable: bool,
+    #[serde(default)]
+    pub edit_disabled_reason: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct NotePage {
+    #[serde(default)]
+    pub notes: Vec<NoteItem>,
+    #[serde(default)]
+    pub next_cursor: Option<String>,
+    #[serde(default)]
+    pub total_count: Option<u32>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct NoteCommentAttachments {
+    #[serde(default)]
+    pub photo_count: u32,
+    #[serde(default)]
+    pub sticker_count: u32,
+    #[serde(default)]
+    pub other_count: u32,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct NoteComment {
+    pub id: String,
+    #[serde(default)]
+    pub note_id: String,
+    #[serde(default)]
+    pub author_mid: Option<String>,
+    #[serde(default)]
+    pub author_name: String,
+    #[serde(default)]
+    pub is_mine: bool,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub created_time: i64,
+    #[serde(default)]
+    pub attachments: NoteCommentAttachments,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CommentPage {
+    #[serde(default)]
+    pub comments: Vec<NoteComment>,
+    #[serde(default)]
+    pub next_cursor: Option<String>,
+    #[serde(default)]
+    pub total_count: Option<u32>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateNoteCommentResult {
+    #[serde(default)]
+    pub comment: Option<NoteComment>,
+    #[serde(default)]
+    pub chat_mid: String,
+    #[serde(default)]
+    pub note_id: String,
+}
 #[derive(Debug, Clone, serde::Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReplyTarget {
@@ -423,5 +547,71 @@ mod tests {
             value,
             serde_json::json!({ "id": 7, "method": "list_chats" })
         );
+    }
+
+    #[test]
+    fn parses_note_page_and_comment_page_models() {
+        let page: NotePage = serde_json::from_value(serde_json::json!({
+            "notes": [{
+                "id": "1172386000547118214",
+                "chatMid": "c11111111111111111111111111111111",
+                "homeId": "c11111111111111111111111111111111",
+                "authorMid": "uaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "authorName": "Alice",
+                "isMine": true,
+                "text": "สวัสดีโน้ต",
+                "createdTime": 1700000000000_i64,
+                "updatedTime": 1700000005000_i64,
+                "likeCount": 2,
+                "commentCount": 1,
+                "liked": true,
+                "allowComment": true,
+                "attachments": {
+                    "photoCount": 1,
+                    "videoCount": 0,
+                    "stickerCount": 0,
+                    "locationCount": 0,
+                    "hasLinkPreview": true,
+                    "linkTitle": "LINE",
+                    "linkUrl": "https://line.me/",
+                    "hasOtherRichContent": false
+                },
+                "editable": false,
+                "editDisabledReason": "rich_content"
+            }],
+            "nextCursor": "1172386000547118214:1700000005000",
+            "totalCount": 5
+        }))
+        .unwrap();
+        assert_eq!(page.notes.len(), 1);
+        assert_eq!(page.notes[0].attachments.photo_count, 1);
+        assert_eq!(
+            page.notes[0].edit_disabled_reason.as_deref(),
+            Some("rich_content")
+        );
+        assert_eq!(
+            page.next_cursor.as_deref(),
+            Some("1172386000547118214:1700000005000")
+        );
+        assert_eq!(page.total_count, Some(5));
+
+        let comments: CommentPage = serde_json::from_value(serde_json::json!({
+            "comments": [{
+                "id": "cmt-1",
+                "noteId": "1172386000547118214",
+                "authorMid": null,
+                "authorName": "",
+                "isMine": false,
+                "text": "",
+                "createdTime": 1700000001000_i64,
+                "attachments": { "photoCount": 1, "stickerCount": 0, "otherCount": 0 }
+            }],
+            "nextCursor": null,
+            "totalCount": 1
+        }))
+        .unwrap();
+        assert_eq!(comments.comments.len(), 1);
+        assert_eq!(comments.comments[0].attachments.photo_count, 1);
+        assert!(comments.next_cursor.is_none());
     }
 }

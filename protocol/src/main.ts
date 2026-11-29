@@ -56,6 +56,7 @@ import {
   albumService,
   extractAlbum,
 } from "./albums.ts";
+import { handleNoteCommand } from "./notes.ts";
 
 type Json = Record<string, unknown>;
 
@@ -1885,6 +1886,21 @@ async function handle(req: Json) {
           } catch { /* Already renamed. */ }
         }
         ok(id, { path });
+        break;
+      }
+      case "list_notes":
+      case "get_note":
+      case "create_note":
+      case "update_note":
+      case "delete_note":
+      case "list_note_comments":
+      case "create_note_comment": {
+        await handleNoteCommand(id, method, params, {
+          getClient: () => client,
+          contactIndex,
+          ok,
+          fail,
+        });
         break;
       }
       case "send_location":

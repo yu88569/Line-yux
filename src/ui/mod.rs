@@ -27,6 +27,7 @@ mod message_share;
 mod message_share_tests;
 mod messages;
 mod mic_test;
+mod notes;
 mod notifications;
 mod qr;
 mod replies;
@@ -244,6 +245,7 @@ fn build_state(
         call_btn: shell.call_btn,
         video_call_btn: shell.video_call_btn,
         mute_btn: shell.mute_btn,
+        notes_btn: shell.notes_btn,
         chat_header_stack: shell.chat_header_stack,
         share_select_back: shell.share_select_back,
         share_select_title: shell.share_select_title,
@@ -291,6 +293,7 @@ fn build_state(
         saved_attachment_buttons: Rc::new(RefCell::new(HashMap::new())),
         chat_media: Rc::new(RefCell::new(Vec::new())),
         chat_media_viewers: Rc::new(RefCell::new(Vec::new())),
+        note_windows: Rc::new(RefCell::new(Vec::new())),
     };
 
     setup_reply_strip(&state);
@@ -1199,6 +1202,9 @@ fn apply_ui_language(state: &AppState) {
         .friends_btn
         .set_tooltip_text(Some(&crate::i18n::t("friends")));
     state
+        .notes_btn
+        .set_tooltip_text(Some(&crate::i18n::t("notes")));
+    state
         .mic_btn
         .set_tooltip_text(Some(&crate::i18n::t("voice_message")));
     state
@@ -1633,6 +1639,9 @@ fn wire_actions(state: &AppState) {
                     locations::fail_pending_locations(&s2);
                     message_share::fail_pending_shares(&s2);
                     message_share::exit_selection_mode(&s2);
+                    notes::fail_pending_notes(&s2);
+                    notes::close_all_notes(&s2);
+                    s2.notes_btn.set_sensitive(false);
                     s2.pending.borrow_mut().clear();
                     s2.last_marked_read.borrow_mut().clear();
                     clear_reply(&s2);
@@ -1677,6 +1686,9 @@ fn wire_actions(state: &AppState) {
                     locations::fail_pending_locations(&s2);
                     message_share::fail_pending_shares(&s2);
                     message_share::exit_selection_mode(&s2);
+                    notes::fail_pending_notes(&s2);
+                    notes::close_all_notes(&s2);
+                    s2.notes_btn.set_sensitive(false);
                     s2.pending.borrow_mut().clear();
                     s2.last_marked_read.borrow_mut().clear();
                     clear_reply(&s2);
@@ -1798,6 +1810,21 @@ fn wire_actions(state: &AppState) {
     let s = state.clone();
     state.mute_btn.connect_clicked(move |_| {
         toggle_chat_mute(&s);
+    });
+    let s = state.clone();
+    state.notes_btn.connect_clicked(move |_| {
+        let Some(chat_mid) = s.current_chat.borrow().clone() else {
+            toast(&s, &crate::i18n::t("select_chat_first"));
+            return;
+        };
+        let (chat_name, chat_kind) = s
+            .chats
+            .borrow()
+            .iter()
+            .find(|c| c.mid == chat_mid)
+            .map(|c| (c.name.clone(), c.kind.clone()))
+            .unwrap_or_else(|| (chat_mid.clone(), String::new()));
+        notes::open_notes(&s, &chat_mid, &chat_name, &chat_kind);
     });
 }
 
@@ -1924,6 +1951,7 @@ fn open_chat(state: &AppState, chat: &ChatInfo) {
     // Voice calls are 1:1 user chats only (bots/groups unsupported).
     refresh_call_controls(state);
     state.mute_btn.set_sensitive(true);
+    state.notes_btn.set_sensitive(true);
     update_mute_btn(state, effective_chat_mute(state, &chat.mid));
     state.media_queue.borrow_mut().clear();
     set_msg_state(state, "loading", None);
@@ -1999,6 +2027,9 @@ fn restart_login(state: &AppState) {
     locations::fail_pending_locations(state);
     message_share::fail_pending_shares(state);
     message_share::exit_selection_mode(state);
+    notes::fail_pending_notes(state);
+    notes::close_all_notes(state);
+    state.notes_btn.set_sensitive(false);
     state.pending.borrow_mut().clear();
     login::show_method_stage(&state.login);
     login::set_phase(&state.login, login::LoginPhase::Restarting);

@@ -81,6 +81,7 @@ pub struct ShellWidgets {
     pub call_btn: gtk::Button,
     pub video_call_btn: gtk::Button,
     pub mute_btn: gtk::Button,
+    pub notes_btn: gtk::Button,
     pub chat_header_stack: gtk::Stack,
     pub share_select_back: gtk::Button,
     pub share_select_title: gtk::Label,
@@ -346,7 +347,14 @@ pub fn build_shell_page() -> ShellWidgets {
         .css_classes(["flat", "circular"])
         .sensitive(false)
         .build();
+    let notes_btn = gtk::Button::builder()
+        .icon_name("document-edit-symbolic")
+        .tooltip_text(crate::i18n::t("notes"))
+        .css_classes(["flat", "circular"])
+        .sensitive(false)
+        .build();
     chat_bar.append(&title_col);
+    chat_bar.append(&notes_btn);
     chat_bar.append(&mute_btn);
     chat_bar.append(&call_btn);
     chat_bar.append(&video_call_btn);
@@ -719,6 +727,7 @@ pub fn build_shell_page() -> ShellWidgets {
         call_btn,
         video_call_btn,
         mute_btn,
+        notes_btn,
         chat_header_stack,
         share_select_back,
         share_select_title,
@@ -1368,6 +1377,56 @@ pub fn load_css() {
             min-height: 40px;
             font-weight: 700;
             border-radius: 12px;
+        }
+        .line-notes-window {
+            background: @window_bg_color;
+        }
+        .line-note-list {
+            background: transparent;
+        }
+        .line-note-list row {
+            background: transparent;
+            padding: 4px 0;
+        }
+        .line-note-card {
+            background: alpha(@card_bg_color, 0.96);
+            border: 1px solid alpha(@borders, 0.45);
+            border-radius: 12px;
+            padding: 12px 14px;
+        }
+        .line-note-card:hover {
+            border-color: alpha(@accent_bg_color, 0.55);
+        }
+        .line-note-badge {
+            font-size: 0.8em;
+            padding: 2px 8px;
+            border-radius: 999px;
+            background: alpha(@accent_bg_color, 0.16);
+            color: @accent_color;
+        }
+        .line-note-banner {
+            background: alpha(@warning_bg_color, 0.16);
+            border: 1px solid alpha(@warning_bg_color, 0.45);
+            border-radius: 10px;
+            padding: 8px 12px;
+        }
+        .line-note-error {
+            color: @error_color;
+        }
+        .line-note-editor-frame {
+            background: @view_bg_color;
+            border: 1px solid alpha(@borders, 0.55);
+            border-radius: 10px;
+        }
+        .line-note-editor {
+            background: transparent;
+            padding: 8px;
+        }
+        .line-note-comment {
+            background: alpha(@card_bg_color, 0.72);
+            border: 1px solid alpha(@borders, 0.35);
+            border-radius: 10px;
+            padding: 8px 12px;
         }
         "#,
     );
