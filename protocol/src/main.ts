@@ -38,6 +38,7 @@ import {
   CONTACTS_CACHE_VERSION,
   handleContactAdded,
   handleProfileUpdate,
+  isOfficialAccountContact,
   pruneUserContacts,
   resolveContactInfo as resolveIdentity,
   resolveSenderPicture,
@@ -784,8 +785,15 @@ async function refreshContactIndex(force = false) {
       for (const c of contacts ?? []) {
         const mid = String(c.mid ?? "");
         if (!mid) continue;
-        const type = String(c.type ?? "");
-        const kind = /BOT/i.test(type) ? "bot" : "dm";
+        const kind = isOfficialAccountContact(
+            c as {
+              type?: string | number;
+              capableBuddy?: boolean;
+              attributes?: number;
+            },
+          )
+          ? "bot"
+          : "dm";
         contactIndex.set(mid, {
           name: c.displayName || mid,
           picturePath: picturePathOf({
@@ -802,14 +810,21 @@ async function refreshContactIndex(force = false) {
       for (const mid of slice) {
         try {
           const c = await client.base.talk.getContact({ mid });
-          const type = String(c.type ?? "");
           contactIndex.set(mid, {
             name: c.displayName || mid,
             picturePath: picturePathOf({
               picturePath: c.picturePath,
               pictureStatus: c.pictureStatus,
             }),
-            kind: /BOT/i.test(type) ? "bot" : "dm",
+            kind: isOfficialAccountContact(
+                c as {
+                  type?: string | number;
+                  capableBuddy?: boolean;
+                  attributes?: number;
+                },
+              )
+              ? "bot"
+              : "dm",
             muted: !!(c as { notificationDisabled?: boolean })
               .notificationDisabled,
           });

@@ -73,6 +73,11 @@ pub struct ShellWidgets {
     pub search_entry: gtk::SearchEntry,
     pub compact_search_btn: gtk::Button,
     pub compact_search_entry: gtk::SearchEntry,
+    pub category_bar_row: gtk::Box,
+    pub category_tabs: gtk::Box,
+    pub category_manage_btn: gtk::Button,
+    pub compact_category_btn: gtk::Button,
+    pub compact_category_popover: gtk::Popover,
     pub mic_btn: gtk::Button,
     pub capture_btn: gtk::Button,
     pub attach_btn: gtk::Button,
@@ -233,6 +238,23 @@ pub fn build_shell_page() -> ShellWidgets {
         });
     }
 
+    let compact_category_btn = gtk::Button::builder()
+        .icon_name("view-grid-symbolic")
+        .tooltip_text(crate::i18n::t("cat_all"))
+        .css_classes(["flat", "circular", "line-compact-cat-btn"])
+        .halign(gtk::Align::Center)
+        .margin_top(2)
+        .margin_bottom(4)
+        .visible(false)
+        .build();
+    let compact_category_popover = gtk::Popover::builder()
+        .autohide(true)
+        .has_arrow(true)
+        .position(gtk::PositionType::Bottom)
+        .css_classes(["line-compact-cat-popover"])
+        .build();
+    compact_category_popover.set_parent(&compact_category_btn);
+
     let search_entry = gtk::SearchEntry::builder()
         .placeholder_text("Search")
         .hexpand(true)
@@ -241,6 +263,102 @@ pub fn build_shell_page() -> ShellWidgets {
         .margin_bottom(8)
         .css_classes(["line-search"])
         .build();
+
+    let category_tabs = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(4)
+        .css_classes(["line-cat-tabs"])
+        .build();
+    let category_scroll = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::External)
+        .vscrollbar_policy(gtk::PolicyType::Never)
+        .propagate_natural_height(true)
+        .min_content_height(32)
+        .hexpand(true)
+        .css_classes(["line-cat-scroll"])
+        .build();
+    category_scroll.set_child(Some(&category_tabs));
+    let cat_scroll_left_btn = gtk::Button::builder()
+        .icon_name("go-previous-symbolic")
+        .valign(gtk::Align::Center)
+        .can_focus(false)
+        .focus_on_click(false)
+        .visible(false)
+        .css_classes(["flat", "circular", "line-cat-scroll-btn"])
+        .build();
+    cat_scroll_left_btn.set_widget_name("cat-scroll-left-btn");
+    let cat_scroll_right_btn = gtk::Button::builder()
+        .icon_name("go-next-symbolic")
+        .valign(gtk::Align::Center)
+        .can_focus(false)
+        .focus_on_click(false)
+        .visible(false)
+        .css_classes(["flat", "circular", "line-cat-scroll-btn"])
+        .build();
+    cat_scroll_right_btn.set_widget_name("cat-scroll-right-btn");
+    {
+        let scroll_ctl = gtk::EventControllerScroll::new(
+            gtk::EventControllerScrollFlags::VERTICAL | gtk::EventControllerScrollFlags::HORIZONTAL,
+        );
+        let hadj = category_scroll.hadjustment();
+        scroll_ctl.connect_scroll(move |_, dx, dy| {
+            if dx.abs() < f64::EPSILON && dy.abs() > f64::EPSILON {
+                let max = (hadj.upper() - hadj.page_size()).max(0.0);
+                hadj.set_value((hadj.value() + dy * 36.0).clamp(0.0, max));
+                return gtk::glib::Propagation::Stop;
+            }
+            gtk::glib::Propagation::Proceed
+        });
+        category_scroll.add_controller(scroll_ctl);
+
+        let hadj = category_scroll.hadjustment();
+        let sync_scroll_btns = {
+            let left = cat_scroll_left_btn.clone();
+            let right = cat_scroll_right_btn.clone();
+            move |adj: &gtk::Adjustment| {
+                let upper = adj.upper();
+                let page = adj.page_size();
+                let value = adj.value();
+                let overflow = upper > page + 1.0;
+                left.set_visible(overflow && value > 1.0);
+                right.set_visible(overflow && value + page < upper - 1.0);
+            }
+        };
+        let sync_changed = sync_scroll_btns.clone();
+        hadj.connect_changed(move |adj| sync_changed(adj));
+        hadj.connect_value_changed(move |adj| sync_scroll_btns(adj));
+
+        let hadj_l = category_scroll.hadjustment();
+        cat_scroll_left_btn.connect_clicked(move |_| {
+            let step = (hadj_l.page_size() * 0.65).max(80.0);
+            let max = (hadj_l.upper() - hadj_l.page_size()).max(0.0);
+            hadj_l.set_value((hadj_l.value() - step).clamp(0.0, max));
+        });
+        let hadj_r = category_scroll.hadjustment();
+        cat_scroll_right_btn.connect_clicked(move |_| {
+            let step = (hadj_r.page_size() * 0.65).max(80.0);
+            let max = (hadj_r.upper() - hadj_r.page_size()).max(0.0);
+            hadj_r.set_value((hadj_r.value() + step).clamp(0.0, max));
+        });
+    }
+    let category_manage_btn = gtk::Button::builder()
+        .icon_name("folder-new-symbolic")
+        .tooltip_text(crate::i18n::t("cat_manage"))
+        .valign(gtk::Align::Center)
+        .css_classes(["flat", "circular", "line-cat-manage-btn"])
+        .build();
+    let category_bar_row = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(2)
+        .margin_start(10)
+        .margin_end(8)
+        .margin_bottom(6)
+        .css_classes(["line-cat-bar-row"])
+        .build();
+    category_bar_row.append(&cat_scroll_left_btn);
+    category_bar_row.append(&category_scroll);
+    category_bar_row.append(&cat_scroll_right_btn);
+    category_bar_row.append(&category_manage_btn);
 
     let side_stack = gtk::Stack::builder()
         .vexpand(true)
@@ -289,7 +407,9 @@ pub fn build_shell_page() -> ShellWidgets {
 
     sidebar.append(&side_header);
     sidebar.append(&compact_search_btn);
+    sidebar.append(&compact_category_btn);
     sidebar.append(&search_entry);
+    sidebar.append(&category_bar_row);
     sidebar.append(&side_stack);
 
     // ---- Conversation ----
@@ -719,6 +839,11 @@ pub fn build_shell_page() -> ShellWidgets {
         search_entry,
         compact_search_btn,
         compact_search_entry,
+        category_bar_row,
+        category_tabs,
+        category_manage_btn,
+        compact_category_btn,
+        compact_category_popover,
         mic_btn,
         capture_btn,
         attach_btn,
@@ -859,6 +984,88 @@ pub fn load_css() {
         .line-search {
             border-radius: 12px;
             margin-bottom: 4px;
+        }
+        .line-cat-bar-row {
+            min-height: 32px;
+        }
+        .line-cat-scroll {
+            background: transparent;
+        }
+        .line-cat-scroll-btn {
+            min-width: 24px;
+            min-height: 24px;
+            padding: 0;
+        }
+        .line-cat-tabs {
+            padding: 2px 0;
+        }
+        button.line-cat-tab {
+            border-radius: 999px;
+            min-height: 28px;
+            min-width: 0;
+            padding: 2px 10px;
+            font-size: 0.85em;
+            font-weight: 500;
+            background: alpha(@card_bg_color, 0.72);
+            border: 1px solid alpha(@borders, 0.35);
+            box-shadow: none;
+        }
+        button.line-cat-tab:hover {
+            background: alpha(@accent_bg_color, 0.14);
+        }
+        button.line-cat-tab.line-cat-tab-active {
+            background: alpha(@accent_bg_color, 0.30);
+            color: @window_fg_color;
+            border-color: alpha(@accent_bg_color, 0.72);
+            font-weight: 700;
+        }
+        .line-cat-unread {
+            background: @accent_bg_color;
+            color: @accent_fg_color;
+            border-radius: 999px;
+            min-width: 16px;
+            padding: 0 5px;
+            font-size: 0.75em;
+            font-weight: 700;
+        }
+        .line-cat-manage-btn {
+            min-width: 28px;
+            min-height: 28px;
+            padding: 0;
+        }
+        .line-cat-window {
+            background: @window_bg_color;
+        }
+        .line-cat-badge {
+            font-size: 0.75em;
+            padding: 1px 7px;
+            border-radius: 999px;
+            background: alpha(@borders, 0.32);
+            opacity: 0.85;
+        }
+        .line-cat-badge-custom {
+            background: alpha(@accent_bg_color, 0.26);
+            color: @window_fg_color;
+            opacity: 1.0;
+        }
+        .line-cat-error {
+            color: @error_color;
+            font-size: 0.85em;
+        }
+        .line-cat-picker-list {
+            background: transparent;
+        }
+        .line-cat-picker-list row {
+            border-radius: 10px;
+            margin: 2px 4px;
+        }
+        .line-compact-cat-list {
+            padding: 4px;
+            min-width: 180px;
+        }
+        .line-compact-cat-item {
+            padding: 6px 10px;
+            border-radius: 8px;
         }
         .line-call-locked {
             opacity: 0.38;

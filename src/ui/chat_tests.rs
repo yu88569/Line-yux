@@ -78,7 +78,7 @@ fn activate_visible_item(state: &AppState, mid: &str, item: usize) {
         .into_iter()
         .filter(|w| w.type_().name() == "GtkModelButton")
         .collect();
-    assert_eq!(buttons.len(), 3);
+    assert_eq!(buttons.len(), 4);
     assert!(buttons[item].is_mapped());
     assert!(buttons[item].is_sensitive());
     assert!(
@@ -657,7 +657,7 @@ fn gtk_menu_actions_mutate_real_state_and_show_status_icons() {
     );
     state.window.destroy();
     state.discord.shutdown();
-    for name in ["hide-chat", "mute-chat", "pin-chat"] {
+    for name in ["hide-chat", "mute-chat", "pin-chat", "chat-categories"] {
         app.remove_action(name);
     }
     drain();
@@ -1722,6 +1722,373 @@ fn gtk_chat_upsert_metadata_update_preserves_order_and_only_promotes_new_activit
 
     state.window.destroy();
     state.discord.shutdown();
+    drain();
+    std::fs::remove_dir_all(temp).unwrap();
+}
+
+#[test]
+#[ignore = "requires a GTK display"]
+fn gtk_chat_categories_filter_manage_persist_and_compact() {
+    let (temp, data, app, state) =
+        chat_fixture("chat-categories", "dev.linegtk.ChatCategoriesFixture");
+    wire_actions(&state);
+    *state.session_ready.borrow_mut() = true;
+    *state.restored_last_chat.borrow_mut() = true;
+    state.config.borrow_mut().language = "th".into();
+    apply_ui_language(&state);
+    state.stack.set_visible_child_name("shell");
+    state.window.set_default_size(1040, 720);
+    state.sidebar_paned.set_position(340);
+    apply_sidebar_compact(&state, 340);
+    state.window.present();
+
+    let make = |mid: &str, name: &str, kind: &str, activity: i64, unread: i64| -> ChatInfo {
+        ChatInfo {
+            mid: mid.into(),
+            name: name.into(),
+            kind: kind.into(),
+            avatar_path: None,
+            last_activity: activity,
+            unread,
+            preview: format!("ข้อความจาก {name}"),
+            muted: false,
+        }
+    };
+
+    state
+        .config
+        .borrow_mut()
+        .chat_preferences
+        .entry("u-hidden".into())
+        .or_default()
+        .hidden = true;
+
+    apply_chats(
+        &state,
+        vec![
+            make("u-alice", "อลิซ", "dm", 500, 2),
+            make("c-team", "ทีมพัฒนา", "group", 400, 3),
+            make("u-shop", "LINE Official Shop", "bot", 300, 1),
+            make("m-open1", "โอเพนแชท Linux", "openchat", 200, 4),
+            make("u-hidden", "แชทซ่อน", "dm", 600, 9),
+        ],
+        false,
+    );
+    drain();
+
+    let tab_buttons = || -> Vec<gtk::Button> {
+        let mut out = Vec::new();
+        let mut child = state.category_tabs.first_child();
+        while let Some(w) = child {
+            if let Ok(btn) = w.clone().downcast::<gtk::Button>() {
+                out.push(btn);
+            }
+            child = w.next_sibling();
+        }
+        out
+    };
+
+    let tab_labels = || -> Vec<String> {
+        tab_buttons()
+            .into_iter()
+            .map(|btn| {
+                descendants(btn.upcast_ref())
+                    .into_iter()
+                    .filter_map(|w| w.downcast::<gtk::Label>().ok())
+                    .find(|l| !l.has_css_class("line-cat-unread"))
+                    .unwrap()
+                    .text()
+                    .to_string()
+            })
+            .collect()
+    };
+
+    let visible_mids = || -> Vec<String> {
+        let chats = state.chats.borrow();
+        let mut mids = Vec::new();
+        for (idx, c) in chats.iter().enumerate() {
+            if state
+                .chat_list
+                .row_at_index(idx as i32)
+                .is_some_and(|r| r.is_visible())
+            {
+                mids.push(c.mid.clone());
+            }
+        }
+        mids
+    };
+
+    let badge_text = |id: &str| -> String {
+        state
+            .category_unread_badges
+            .borrow()
+            .get(id)
+            .filter(|l| l.is_visible())
+            .map(|l| l.text().to_string())
+            .unwrap_or_default()
+    };
+
+    // 1. Default 5 Thai tabs in exact order + unread badges (excluding hidden chat's 9).
+    assert_eq!(
+        tab_labels(),
+        ["รวม", "เพื่อน", "กลุ่ม", "บัญชีทางการ", "โอเพนแชท"]
+    );
+    assert_eq!(badge_text("all"), "10");
+    assert_eq!(badge_text("friends"), "2");
+    assert_eq!(badge_text("groups"), "3");
+    assert_eq!(badge_text("official_accounts"), "1");
+    assert_eq!(badge_text("openchat"), "4");
+    assert_eq!(visible_mids(), ["u-alice", "c-team", "u-shop", "m-open1"]);
+
+    // Verify horizontal scrollbar is external (never covers pills), chevrons scroll, and render snapshot.
+    let cat_scroll = descendants(state.category_bar_row.upcast_ref())
+        .into_iter()
+        .find_map(|w| w.downcast::<gtk::ScrolledWindow>().ok())
+        .expect("category scrolled window exists");
+    assert_eq!(
+        cat_scroll.hscrollbar_policy(),
+        gtk::PolicyType::External,
+        "category bar hides scrollbar so it never overlaps category pills"
+    );
+    let scroll_left_btn = descendants(state.category_bar_row.upcast_ref())
+        .into_iter()
+        .find(|w| w.widget_name() == "cat-scroll-left-btn")
+        .and_then(|w| w.downcast::<gtk::Button>().ok())
+        .expect("left scroll chevron exists");
+    let scroll_right_btn = descendants(state.category_bar_row.upcast_ref())
+        .into_iter()
+        .find(|w| w.widget_name() == "cat-scroll-right-btn")
+        .and_then(|w| w.downcast::<gtk::Button>().ok())
+        .expect("right scroll chevron exists");
+    {
+        let wait_frame = || {
+            let frame = Rc::new(std::cell::Cell::new(false));
+            let ready = frame.clone();
+            state.window.add_tick_callback(move |_, _| {
+                ready.set(true);
+                glib::ControlFlow::Break
+            });
+            wait_for(|| frame.get());
+        };
+        wait_frame();
+        assert!(!scroll_left_btn.is_visible());
+        assert!(scroll_right_btn.is_visible());
+        scroll_right_btn.emit_clicked();
+        wait_frame();
+        let hadj = cat_scroll.hadjustment();
+        assert!(hadj.value() > 0.0, "right chevron scrolls category strip");
+        assert!(scroll_left_btn.is_visible());
+        let paintable = gtk::WidgetPaintable::new(Some(&state.sidebar));
+        let snapshot = gtk::Snapshot::new();
+        let w = state.sidebar.width().max(340) as f64;
+        let h = state.sidebar.height().max(520) as f64;
+        paintable.snapshot(&snapshot, w, h);
+        let node = snapshot.to_node().expect("sidebar renders GTK scene");
+        state
+            .window
+            .renderer()
+            .unwrap()
+            .render_texture(
+                &node,
+                Some(&gtk::graphene::Rect::new(0.0, 0.0, w as f32, 460.0)),
+            )
+            .save_to_png("/tmp/line-gtk-categories-sidebar.png")
+            .unwrap();
+        scroll_left_btn.emit_clicked();
+        wait_frame();
+    }
+
+    // 2. Click each built-in tab and verify filtering.
+    let click_tab = |id: &str| {
+        let target_name = format!("cat-tab-{id}");
+        let btn = tab_buttons()
+            .into_iter()
+            .find(|b| b.widget_name() == target_name)
+            .unwrap_or_else(|| panic!("tab {id} exists"));
+        btn.emit_clicked();
+        drain();
+    };
+
+    click_tab("friends");
+    assert_eq!(visible_mids(), ["u-alice"]);
+    click_tab("groups");
+    assert_eq!(visible_mids(), ["c-team"]);
+    click_tab("official_accounts");
+    assert_eq!(visible_mids(), ["u-shop"]);
+    click_tab("openchat");
+    assert_eq!(visible_mids(), ["m-open1"]);
+    click_tab("all");
+    assert_eq!(visible_mids(), ["u-alice", "c-team", "u-shop", "m-open1"]);
+
+    // 3. Language switch updates all 5 built-in tabs to English and back to Thai.
+    state.config.borrow_mut().language = "en".into();
+    apply_ui_language(&state);
+    drain();
+    assert_eq!(
+        tab_labels(),
+        ["All", "Friends", "Groups", "Official Accounts", "OpenChat"]
+    );
+    state.config.borrow_mut().language = "th".into();
+    apply_ui_language(&state);
+    drain();
+    assert_eq!(
+        tab_labels(),
+        ["รวม", "เพื่อน", "กลุ่ม", "บัญชีทางการ", "โอเพนแชท"]
+    );
+
+    // 4. Open Category Manager, create custom category "งาน" with u-alice + c-team.
+    state.category_manage_btn.emit_clicked();
+    drain();
+    let mgr_win = state
+        .category_manager_ui
+        .borrow()
+        .as_ref()
+        .expect("manager window opens")
+        .window
+        .clone();
+    let find_widget = |root: &gtk::Widget, name: &str| -> gtk::Widget {
+        descendants(root)
+            .into_iter()
+            .find(|w| w.widget_name() == name)
+            .unwrap_or_else(|| panic!("widget {name} exists"))
+    };
+
+    find_widget(mgr_win.upcast_ref(), "cat-manager-new-btn")
+        .downcast::<gtk::Button>()
+        .unwrap()
+        .emit_clicked();
+    drain();
+    find_widget(mgr_win.upcast_ref(), "cat-editor-name")
+        .downcast::<gtk::Entry>()
+        .unwrap()
+        .set_text("งาน");
+    find_widget(mgr_win.upcast_ref(), "cat-pick-check-u-alice")
+        .downcast::<gtk::CheckButton>()
+        .unwrap()
+        .set_active(true);
+    find_widget(mgr_win.upcast_ref(), "cat-pick-check-c-team")
+        .downcast::<gtk::CheckButton>()
+        .unwrap()
+        .set_active(true);
+    find_widget(mgr_win.upcast_ref(), "cat-editor-save-btn")
+        .downcast::<gtk::Button>()
+        .unwrap()
+        .emit_clicked();
+    drain();
+
+    assert_eq!(
+        tab_labels(),
+        ["รวม", "เพื่อน", "กลุ่ม", "บัญชีทางการ", "โอเพนแชท", "งาน"]
+    );
+    assert_eq!(badge_text("custom-1"), "5");
+    click_tab("custom-1");
+    assert_eq!(visible_mids(), ["u-alice", "c-team"]);
+
+    // 5. Reorder custom-1 up and hide openchat; verify persistence on disk.
+    find_widget(mgr_win.upcast_ref(), "cat-up-custom-1")
+        .downcast::<gtk::Button>()
+        .unwrap()
+        .emit_clicked();
+    drain();
+    find_widget(mgr_win.upcast_ref(), "cat-vis-openchat")
+        .downcast::<gtk::Switch>()
+        .unwrap()
+        .set_active(false);
+    drain();
+    assert_eq!(tab_labels(), ["รวม", "เพื่อน", "กลุ่ม", "บัญชีทางการ", "งาน"]);
+    let persisted = AppConfig::load(&data);
+    assert_eq!(persisted.chat_categories.active_category_id, "custom-1");
+    assert!(!persisted.chat_categories.find("openchat").unwrap().visible);
+
+    // 6. Create an empty custom category and confirm empty state shows cat_empty.
+    find_widget(mgr_win.upcast_ref(), "cat-manager-new-btn")
+        .downcast::<gtk::Button>()
+        .unwrap()
+        .emit_clicked();
+    drain();
+    find_widget(mgr_win.upcast_ref(), "cat-editor-name")
+        .downcast::<gtk::Entry>()
+        .unwrap()
+        .set_text("ว่าง");
+    find_widget(mgr_win.upcast_ref(), "cat-editor-save-btn")
+        .downcast::<gtk::Button>()
+        .unwrap()
+        .emit_clicked();
+    drain();
+    click_tab("custom-2");
+    assert_eq!(
+        state.side_stack.visible_child_name().as_deref(),
+        Some("empty")
+    );
+    assert_eq!(
+        state.side_empty.text().as_str(),
+        crate::i18n::t("cat_empty")
+    );
+
+    // Deleting active custom category falls back to "all".
+    {
+        let mut cfg = state.config.borrow_mut();
+        cfg.chat_categories.delete_custom("custom-2").unwrap();
+        cfg.save(&data);
+    }
+    categories::rebuild_category_bar(&state);
+    refresh_chat_visibility(&state);
+    drain();
+    assert_eq!(
+        state.config.borrow().chat_categories.active_category_id,
+        "all"
+    );
+    assert_eq!(
+        state.side_stack.visible_child_name().as_deref(),
+        Some("list")
+    );
+    mgr_win.close();
+    drain();
+
+    // 7. Right-click u-alice -> activate item 3 ("chat-categories") -> inline-create "VIP".
+    activate_visible_item(&state, "u-alice", 3);
+    drain();
+    let assign_win = state
+        .category_assign_ui
+        .borrow()
+        .clone()
+        .expect("quick-assign dialog opens from right-click menu");
+    find_widget(assign_win.upcast_ref(), "cat-assign-quick-entry")
+        .downcast::<gtk::Entry>()
+        .unwrap()
+        .set_text("VIP");
+    find_widget(assign_win.upcast_ref(), "cat-assign-quick-add-btn")
+        .downcast::<gtk::Button>()
+        .unwrap()
+        .emit_clicked();
+    drain();
+    assert!(
+        AppConfig::load(&data)
+            .chat_categories
+            .custom_categories()
+            .any(|c| c.display_name() == "VIP"
+                && c.custom_mids() == Some(&["u-alice".to_string()][..]))
+    );
+    assign_win.close();
+    drain();
+
+    // 8. Compact sidebar hides tab bar and reveals compact category button + popover.
+    state.sidebar_paned.set_position(80);
+    apply_sidebar_compact(&state, 80);
+    drain();
+    assert!(!state.category_bar_row.is_visible());
+    assert!(state.compact_category_btn.is_visible());
+    state.compact_category_btn.emit_clicked();
+    drain();
+    assert!(state.compact_category_popover.is_visible());
+    state.compact_category_popover.popdown();
+    drain();
+
+    state.window.destroy();
+    state.discord.shutdown();
+    for name in ["hide-chat", "mute-chat", "pin-chat", "chat-categories"] {
+        app.remove_action(name);
+    }
     drain();
     std::fs::remove_dir_all(temp).unwrap();
 }

@@ -5,6 +5,7 @@ mod attachment_drafts;
 mod call_window;
 mod calls;
 mod camera_test;
+mod categories;
 mod chat_media_viewer;
 #[cfg(test)]
 mod chat_tests;
@@ -231,6 +232,14 @@ fn build_state(
         search_entry: shell.search_entry,
         compact_search_btn: shell.compact_search_btn,
         compact_search_entry: shell.compact_search_entry,
+        category_bar_row: shell.category_bar_row,
+        category_tabs: shell.category_tabs,
+        category_manage_btn: shell.category_manage_btn,
+        compact_category_btn: shell.compact_category_btn,
+        compact_category_popover: shell.compact_category_popover,
+        category_unread_badges: Rc::new(RefCell::new(HashMap::new())),
+        category_manager_ui: Rc::new(RefCell::new(None)),
+        category_assign_ui: Rc::new(RefCell::new(None)),
         sidebar: shell.sidebar,
         sidebar_paned: shell.sidebar_paned,
         side_header: shell.side_header,
@@ -297,6 +306,7 @@ fn build_state(
     };
 
     setup_reply_strip(&state);
+    categories::rebuild_category_bar(&state);
     (state, tray_rx)
 }
 
@@ -834,9 +844,11 @@ fn apply_sidebar_compact(state: &AppState, width: i32) {
             }
         }
         state.search_entry.set_visible(!compact);
+        state.category_bar_row.set_visible(!compact);
         state.side_title.set_visible(!compact);
         state.side_header.set_visible(!compact);
         state.compact_search_btn.set_visible(compact);
+        state.compact_category_btn.set_visible(compact);
     }
     set_chat_rows_compact(state, compact);
 }
@@ -1231,6 +1243,8 @@ fn apply_ui_language(state: &AppState) {
     state
         .compact_search_btn
         .set_tooltip_text(Some(&crate::i18n::t("search")));
+    categories::apply_language(state);
+    refresh_chat_visibility(state);
     state
         .side_load_label
         .set_text(&crate::i18n::t("loading_chats"));
@@ -1551,6 +1565,7 @@ fn wire_actions(state: &AppState) {
     });
 
     wire_chat_context_menu(state);
+    categories::wire_controls(state);
     message_share::wire_controls(state);
     let s = state.clone();
     state.chat_list.connect_row_activated(move |_list, row| {
@@ -1631,6 +1646,10 @@ fn wire_actions(state: &AppState) {
                 let s2 = s.clone();
                 Rc::new(move |mid| set_chat_hidden(&s2, mid, false))
             },
+            on_manage_categories: {
+                let s2 = s.clone();
+                Rc::new(move || categories::open_manager(&s2))
+            },
             on_logout: {
                 let s2 = s.clone();
                 Rc::new(move || {
@@ -1641,6 +1660,7 @@ fn wire_actions(state: &AppState) {
                     message_share::exit_selection_mode(&s2);
                     notes::fail_pending_notes(&s2);
                     notes::close_all_notes(&s2);
+                    categories::close_windows(&s2);
                     s2.notes_btn.set_sensitive(false);
                     s2.pending.borrow_mut().clear();
                     s2.last_marked_read.borrow_mut().clear();
@@ -1688,6 +1708,7 @@ fn wire_actions(state: &AppState) {
                     message_share::exit_selection_mode(&s2);
                     notes::fail_pending_notes(&s2);
                     notes::close_all_notes(&s2);
+                    categories::close_windows(&s2);
                     s2.notes_btn.set_sensitive(false);
                     s2.pending.borrow_mut().clear();
                     s2.last_marked_read.borrow_mut().clear();
@@ -1743,16 +1764,14 @@ fn wire_actions(state: &AppState) {
     });
 
     let s = state.clone();
-    state.search_entry.connect_search_changed(move |entry| {
-        filter_chats(&s, &entry.text());
+    state.search_entry.connect_search_changed(move |_| {
+        refresh_chat_visibility(&s);
     });
 
     let s = state.clone();
-    state
-        .compact_search_entry
-        .connect_search_changed(move |entry| {
-            filter_chats(&s, &entry.text());
-        });
+    state.compact_search_entry.connect_search_changed(move |_| {
+        refresh_chat_visibility(&s);
+    });
 
     let s = state.clone();
     state.capture_btn.connect_clicked(move |_| {

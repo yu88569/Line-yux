@@ -1,6 +1,6 @@
 import { picturePathOf } from "./contacts.ts";
 
-export const CONTACTS_CACHE_VERSION = 2;
+export const CONTACTS_CACHE_VERSION = 3;
 export const CHAT_CACHE_VERSION = 2;
 
 export type ContactInfo = {
@@ -33,8 +33,31 @@ type ContactMetadata = {
   picturePath?: string;
   pictureStatus?: string;
   type?: string | number;
+  capableBuddy?: boolean;
+  attributes?: number;
   notificationDisabled?: boolean;
 };
+
+const CONTACT_ATTRIBUTE_CAPABLE_BUDDY = 32;
+
+export function isOfficialAccountContact(contact: ContactMetadata): boolean {
+  if (contact.capableBuddy === true) return true;
+  if (
+    typeof contact.attributes === "number" &&
+    (contact.attributes & CONTACT_ATTRIBUTE_CAPABLE_BUDDY) !== 0
+  ) {
+    return true;
+  }
+  const type = String(contact.type ?? "");
+  return type === "8" || /BOT/i.test(type);
+}
+
+export function fallbackKindForMid(mid: string): string {
+  if (mid.startsWith("c") || mid.startsWith("r")) return "group";
+  if (mid.startsWith("m")) return "openchat";
+  if (mid.startsWith("b")) return "bot";
+  return "dm";
+}
 
 type ChatMetadata = {
   chatName?: string;
@@ -81,7 +104,7 @@ function contactInfoFromMetadata(
   return {
     name: contact.displayName || mid,
     picturePath: picturePathOf(contact),
-    kind: /BOT/i.test(String(contact.type ?? "")) ? "bot" : fallbackKind,
+    kind: isOfficialAccountContact(contact) ? "bot" : fallbackKind,
     muted: !!contact.notificationDisabled,
   };
 }
@@ -105,7 +128,7 @@ export async function resolveContactInfo(
   const fallback = cached ?? {
     name: mid,
     picturePath: null,
-    kind: group ? "group" : "dm",
+    kind: fallbackKindForMid(mid),
     muted: false,
   };
   const talk = runtime.getTalk();

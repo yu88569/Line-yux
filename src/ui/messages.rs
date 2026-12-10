@@ -1309,17 +1309,23 @@ pub(super) fn spawn_audio_player(
     Err("no audio player (mpv/ffplay)".into())
 }
 
-pub(super) fn filter_chats(state: &AppState, query: &str) {
+pub(super) fn filter_chats(state: &AppState, query: &str) -> usize {
     let q = query.trim().to_lowercase();
     let chats = state.chats.borrow();
+    let config = state.config.borrow();
+    let mut visible_count = 0usize;
     let mut idx = 0;
     while let Some(row) = state.chat_list.row_at_index(idx) {
         let visible = chats
             .get(idx as usize)
-            .is_some_and(|chat| chat_matches(&state.config.borrow(), chat, &q));
+            .is_some_and(|chat| chat_matches(&config, chat, &q));
         row.set_visible(visible);
+        if visible {
+            visible_count += 1;
+        }
         idx += 1;
     }
+    visible_count
 }
 
 pub(super) fn append_flex_card(

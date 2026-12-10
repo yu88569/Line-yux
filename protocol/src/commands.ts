@@ -21,6 +21,7 @@ import {
   chatInfo,
   type ChatRow,
   type ContactInfo,
+  fallbackKindForMid,
 } from "./chat_identity.ts";
 import {
   classifyPasswordLoginFailure,
@@ -374,8 +375,7 @@ export function createCommandService(runtime: CommandRuntime) {
           byMid.set(mid, {
             mid,
             name: contactIndex.get(mid)?.name || mid,
-            kind: contactIndex.get(mid)?.kind ||
-              (mid.startsWith("c") ? "group" : "dm"),
+            kind: contactIndex.get(mid)?.kind || fallbackKindForMid(mid),
             avatarPath: await existingFile(join(avatarDir, `${mid}.jpg`)),
             picturePath: contactIndex.get(mid)?.picturePath ?? null,
             lastActivity: Number(

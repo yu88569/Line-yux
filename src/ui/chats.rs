@@ -11,6 +11,7 @@ pub(super) fn sort_chats(chats: &mut [ChatInfo], config: &AppConfig) {
 
 pub(super) fn chat_matches(config: &AppConfig, chat: &ChatInfo, query: &str) -> bool {
     !config.chat_hidden(&chat.mid)
+        && config.chat_categories.matches_active(chat)
         && (query.is_empty()
             || chat.name.to_lowercase().contains(query)
             || chat.preview.to_lowercase().contains(query))
@@ -26,24 +27,37 @@ pub(super) fn effective_chat_mute(state: &AppState, mid: &str) -> bool {
     state.config.borrow().chat_muted(mid, server_muted)
 }
 
-fn refresh_chat_visibility(state: &AppState) {
+pub(super) fn refresh_chat_visibility(state: &AppState) {
     let query = if *state.sidebar_compact.borrow() {
         state.compact_search_entry.text()
     } else {
         state.search_entry.text()
     };
-    filter_chats(state, &query);
-    let count = state
-        .chats
-        .borrow()
-        .iter()
-        .filter(|c| !state.config.borrow().chat_hidden(&c.mid))
-        .count();
-    if count == 0 {
-        set_side_state(state, "empty", Some(&crate::i18n::t("no_chats")));
-    } else {
-        set_side_state(state, "list", None);
+    let visible_count = filter_chats(state, &query);
+    if state.side_stack.visible_child_name().as_deref() != Some("loading") {
+        let non_hidden_total = {
+            let cfg = state.config.borrow();
+            state
+                .chats
+                .borrow()
+                .iter()
+                .filter(|c| !cfg.chat_hidden(&c.mid))
+                .count()
+        };
+        if non_hidden_total == 0 {
+            set_side_state(state, "empty", Some(&crate::i18n::t("no_chats")));
+        } else if visible_count == 0 {
+            let msg = if !query.trim().is_empty() {
+                crate::i18n::t("file_share_no_match")
+            } else {
+                crate::i18n::t("cat_empty")
+            };
+            set_side_state(state, "empty", Some(&msg));
+        } else {
+            set_side_state(state, "list", None);
+        }
     }
+    categories::refresh_category_badges(state);
     refresh_tray_menu(state);
 }
 
@@ -169,12 +183,14 @@ pub(super) fn upsert_chat_row(state: &AppState, chat: ChatInfo) {
 
     if existed {
         let mut promoted = false;
+        let mut kind_changed = false;
         if let Some(cur) = state.chats.borrow_mut().iter_mut().find(|c| c.mid == mid) {
             if !chat.name.is_empty() && chat.name != mid {
                 cur.name = chat.name.clone();
             }
-            if !chat.kind.is_empty() {
+            if !chat.kind.is_empty() && cur.kind != chat.kind {
                 cur.kind = chat.kind.clone();
+                kind_changed = true;
             }
             if !chat.preview.is_empty() {
                 cur.preview = chat.preview.clone();
@@ -196,6 +212,8 @@ pub(super) fn upsert_chat_row(state: &AppState, chat: ChatInfo) {
         // updates (name/avatar/mute) keep the chat in its current sidebar slot.
         if promoted {
             promote_chat_to_top(state, &mid);
+        } else if kind_changed {
+            refresh_chat_visibility(state);
         }
         // Update name label on the row (first heading label in the row).
         if let Some(pos) = state.chats.borrow().iter().position(|c| c.mid == mid)
@@ -674,6 +692,7 @@ pub(super) fn clear_sidebar_unread(state: &AppState, chat_mid: &str) {
         badge.set_text("");
         badge.set_visible(false);
     }
+    categories::refresh_category_badges(state);
     refresh_tray_menu(state);
 }
 
@@ -702,6 +721,7 @@ pub(super) fn bump_unread(state: &AppState, chat_mid: &str) {
         badge.set_text(&n.to_string());
         badge.set_visible(true);
     }
+    categories::refresh_category_badges(state);
     refresh_tray_menu(state);
 }
 
@@ -800,7 +820,7 @@ pub(super) fn set_chat_hidden(state: &AppState, mid: &str, hidden: bool) {
 }
 
 pub(super) fn wire_chat_context_menu(state: &AppState) {
-    for name in ["hide-chat", "mute-chat", "pin-chat"] {
+    for name in ["hide-chat", "mute-chat", "pin-chat", "chat-categories"] {
         let action = gio::SimpleAction::new(name, Some(glib::VariantTy::STRING));
         let s = state.clone();
         action.connect_activate(move |_, target| {
@@ -810,6 +830,7 @@ pub(super) fn wire_chat_context_menu(state: &AppState) {
             match name {
                 "hide-chat" => set_chat_hidden(&s, mid, true),
                 "mute-chat" => toggle_chat_mute_for(&s, mid),
+                "chat-categories" => categories::open_assign_dialog(&s, mid),
                 _ => {
                     {
                         let mut config = s.config.borrow_mut();
@@ -900,6 +921,7 @@ fn chat_context_menu(config: &AppConfig, chat: &ChatInfo) -> gio::Menu {
             },
             "app.pin-chat",
         ),
+        ("chat_categories_menu", "app.chat-categories"),
     ] {
         let item = gio::MenuItem::new(Some(&crate::i18n::t(label)), None);
         item.set_action_and_target_value(Some(action), Some(&chat.mid.to_variant()));
@@ -954,10 +976,15 @@ mod preference_tests {
         let mut group = chat("c-group", 10);
         group.muted = true;
         let menu = chat_context_menu(&cfg, &group);
-        assert_eq!(menu.n_items(), 3);
-        for (index, action) in ["app.hide-chat", "app.mute-chat", "app.pin-chat"]
-            .iter()
-            .enumerate()
+        assert_eq!(menu.n_items(), 4);
+        for (index, action) in [
+            "app.hide-chat",
+            "app.mute-chat",
+            "app.pin-chat",
+            "app.chat-categories",
+        ]
+        .iter()
+        .enumerate()
         {
             assert_eq!(
                 menu.item_attribute_value(index as i32, "action", None)

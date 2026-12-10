@@ -14,6 +14,7 @@ pub struct SettingsDeps {
     pub config: Rc<RefCell<AppConfig>>,
     pub hidden_chats: Vec<(String, String)>,
     pub on_restore_chat: Rc<dyn Fn(&str)>,
+    pub on_manage_categories: Rc<dyn Fn()>,
     pub on_logout: Rc<dyn Fn()>,
     pub on_lang: Rc<dyn Fn()>,
     pub on_animations: Rc<dyn Fn(bool)>,
@@ -31,9 +32,43 @@ pub fn open_settings(parent: &impl IsA<gtk::Window>, deps: SettingsDeps) {
         .build();
 
     let chats_page = libadwaita::PreferencesPage::builder()
-        .title(i18n::t("hidden_chats"))
+        .title(i18n::t("settings_chats"))
         .icon_name("view-list-symbolic")
         .build();
+    let categories_group = libadwaita::PreferencesGroup::builder()
+        .title(i18n::t("cat_manage"))
+        .description(i18n::t("cat_manage_desc"))
+        .build();
+    let (visible_cats, custom_cats) = {
+        let cfg = deps.config.borrow();
+        (
+            cfg.chat_categories.visible_categories().count(),
+            cfg.chat_categories.custom_categories().count(),
+        )
+    };
+    let categories_row = libadwaita::ActionRow::builder()
+        .title(i18n::t("cat_manage_short"))
+        .subtitle(i18n::tf(
+            "cat_manage_summary",
+            &[
+                ("visible", &visible_cats.to_string()),
+                ("custom", &custom_cats.to_string()),
+            ],
+        ))
+        .activatable(true)
+        .build();
+    categories_row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
+    {
+        let on_manage = deps.on_manage_categories.clone();
+        let win_close = win.clone();
+        categories_row.connect_activated(move |_| {
+            win_close.close();
+            on_manage();
+        });
+    }
+    categories_group.add(&categories_row);
+    chats_page.add(&categories_group);
+
     let hidden_group = libadwaita::PreferencesGroup::builder()
         .title(i18n::t("hidden_chats"))
         .description(i18n::t("hidden_chats_description"))

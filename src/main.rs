@@ -1,3 +1,4 @@
+mod chat_categories;
 mod config;
 mod desktop_notify;
 mod discord_rpc;

@@ -19,6 +19,7 @@ pub struct ChatPreferences {
 #[serde(default)]
 pub struct AppConfig {
     pub chat_preferences: HashMap<String, ChatPreferences>,
+    pub chat_categories: crate::chat_categories::ChatCategoriesConfig,
     pub theme: String,    // system | dark | light
     pub language: String, // en | th
     pub font_scale: f64,  // UI scale 0.60 .. 1.40 (1.0 = 100%)
@@ -81,6 +82,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             chat_preferences: HashMap::new(),
+            chat_categories: crate::chat_categories::ChatCategoriesConfig::default(),
             theme: "system".into(),
             language: "th".into(),
             font_scale: 1.0,
@@ -203,6 +205,7 @@ impl AppConfig {
         self.call_spk_volume = finite_or(self.call_spk_volume, 1.0).clamp(0.0, 4.0);
         self.sidebar_width = self.sidebar_width.clamp(80, 520);
         self.notifications_muted_until = self.notifications_muted_until.max(0);
+        self.chat_categories.normalize();
     }
 
     /// Discord Application ID from settings, env, or the built-in default.
@@ -432,6 +435,48 @@ mod tests {
             AppConfig::system_downloads_dir()
         );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn chat_categories_default_from_legacy_json_and_round_trip() {
+        let legacy: AppConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(
+            legacy
+                .chat_categories
+                .categories
+                .iter()
+                .map(|c| c.id.as_str())
+                .collect::<Vec<_>>(),
+            ["all", "friends", "groups", "official_accounts", "openchat"]
+        );
+        assert_eq!(legacy.chat_categories.active_category_id, "all");
+
+        let mut cfg = AppConfig::default();
+        let custom_id = cfg
+            .chat_categories
+            .create_custom("งาน", vec!["u-alice".into(), "c-team".into()])
+            .unwrap();
+        cfg.chat_categories
+            .move_category(&custom_id, crate::chat_categories::MoveDirection::Up);
+        cfg.chat_categories.set_visible("openchat", false).unwrap();
+        assert!(cfg.chat_categories.set_active(&custom_id));
+
+        let dir = std::env::temp_dir().join(format!(
+            "line-gtk-categories-config-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        cfg.save_atomic(&dir).unwrap();
+        let loaded = AppConfig::load(&dir);
+        assert_eq!(loaded.chat_categories.active_category_id, custom_id);
+        assert!(!loaded.chat_categories.find("openchat").unwrap().visible);
+        let custom = loaded.chat_categories.find(&custom_id).unwrap();
+        assert_eq!(custom.display_name(), "งาน");
+        assert_eq!(
+            custom.custom_mids(),
+            Some(&["u-alice".to_string(), "c-team".to_string()][..])
+        );
+        fs::remove_dir_all(dir).unwrap();
     }
 }
 

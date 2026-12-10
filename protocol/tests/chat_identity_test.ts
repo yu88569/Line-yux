@@ -10,9 +10,11 @@ import {
   chatInfo,
   type ContactInfo,
   type ContactSyncRuntime,
+  fallbackKindForMid,
   handleContactAdded,
   handleProfileUpdate,
   type IdentityRuntime,
+  isOfficialAccountContact,
   pruneUserContacts,
   resolveContactInfo,
   resolveSenderPicture,
@@ -738,4 +740,25 @@ Deno.test("fetchMessages does not insert group BOT_CHECK senders into contactInd
   } finally {
     await Deno.remove(directory, { recursive: true });
   }
+});
+
+Deno.test("isOfficialAccountContact and fallbackKindForMid classify OA, rooms, and openchats", () => {
+  assertEquals(isOfficialAccountContact({ capableBuddy: true }), true);
+  assertEquals(isOfficialAccountContact({ attributes: 32 }), true);
+  assertEquals(isOfficialAccountContact({ attributes: 35 }), true);
+  assertEquals(isOfficialAccountContact({ type: 8 }), true);
+  assertEquals(isOfficialAccountContact({ type: "PROMOTION_BOT" }), true);
+  assertEquals(
+    isOfficialAccountContact({
+      type: "QRCODE",
+      capableBuddy: false,
+      attributes: 3,
+    }),
+    false,
+  );
+  assertEquals(fallbackKindForMid("u123"), "dm");
+  assertEquals(fallbackKindForMid("c123"), "group");
+  assertEquals(fallbackKindForMid("r123"), "group");
+  assertEquals(fallbackKindForMid("b123"), "bot");
+  assertEquals(fallbackKindForMid("m123"), "openchat");
 });
