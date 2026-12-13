@@ -333,11 +333,19 @@ enum MicEvent {
     },
 }
 
+fn push_pcm_ring(rec: &mut std::collections::VecDeque<u8>, bytes: &[u8], cap: usize) {
+    rec.extend(bytes.iter().copied());
+    if rec.len() > cap {
+        let excess = (rec.len() - cap) & !1;
+        rec.drain(..excess);
+    }
+}
+
 struct MicTestController {
     active_stop: RefCell<Option<Arc<AtomicBool>>>,
     gain_bits: Arc<AtomicU32>,
     loopback_enabled: Arc<AtomicBool>,
-    recorded_pcm: Arc<Mutex<Vec<u8>>>,
+    recorded_pcm: Arc<Mutex<std::collections::VecDeque<u8>>>,
     capture_child: Arc<Mutex<Option<Child>>>,
     playback_child: Arc<Mutex<Option<Child>>>,
     tx: async_channel::Sender<MicEvent>,
@@ -353,7 +361,7 @@ impl MicTestController {
             active_stop: RefCell::new(None),
             gain_bits: Arc::new(AtomicU32::new((initial_gain as f32).to_bits())),
             loopback_enabled: Arc::new(AtomicBool::new(false)),
-            recorded_pcm: Arc::new(Mutex::new(Vec::new())),
+            recorded_pcm: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             capture_child: Arc::new(Mutex::new(None)),
             playback_child: Arc::new(Mutex::new(None)),
             tx,
@@ -475,11 +483,7 @@ impl MicTestController {
                 let gained_metrics = analyze_pcm_s16le(&gained_pcm);
 
                 let recorded_secs = if let Ok(mut rec) = recorded_pcm.lock() {
-                    rec.extend_from_slice(&gained_pcm);
-                    if rec.len() > MAX_RECORD_BYTES {
-                        let excess = (rec.len() - MAX_RECORD_BYTES) & !1;
-                        rec.drain(..excess);
-                    }
+                    push_pcm_ring(&mut rec, &gained_pcm, MAX_RECORD_BYTES);
                     rec.len() as f64 / (SAMPLE_RATE * 2) as f64
                 } else {
                     0.0
@@ -537,7 +541,13 @@ impl MicTestController {
         let pcm = self
             .recorded_pcm
             .lock()
-            .map(|buf| buf.clone())
+            .map(|buf| {
+                let (a, b) = buf.as_slices();
+                let mut out = Vec::with_capacity(buf.len());
+                out.extend_from_slice(a);
+                out.extend_from_slice(b);
+                out
+            })
             .unwrap_or_default();
         if pcm.len() < FRAME_BYTES {
             return;
@@ -740,30 +750,57 @@ pub fn attach_mic_test_ui(
 
     let refresh_health: Rc<dyn Fn()> = {
         let cfg = config.clone();
-        let ctl = ctl.clone();
-        let test_row = test_row.clone();
-        let test_btn = test_btn.clone();
-        let play_btn = play_btn.clone();
-        let level_bar = level_bar.clone();
-        let db_label = db_label.clone();
+        let ctl = Rc::downgrade(&ctl);
+        let test_row = test_row.downgrade();
+        let test_btn = test_btn.downgrade();
+        let play_btn = play_btn.downgrade();
+        let level_bar = level_bar.downgrade();
+        let db_label = db_label.downgrade();
         let last_health = last_health.clone();
         Rc::new(move || {
             let input = cfg.borrow().audio_input.clone();
-            let health = inspect_pulse_source(&input);
-            *last_health.borrow_mut() = health.clone();
-            if !ctl.capturing.get() && !ctl.playing.get() {
-                test_row.set_subtitle(&format_idle_subtitle(health.as_ref(), ctl.recorded_secs()));
-                test_btn.set_label(&i18n::t("mic_test_start"));
-                test_btn.remove_css_class("destructive-action");
-                test_btn.add_css_class("suggested-action");
-                play_btn.set_label(&i18n::t("mic_test_play"));
-                play_btn.set_sensitive(ctl.has_recording());
-                level_bar.set_value(0.0);
-                db_label.set_text("-- dB");
-            }
+            let ctl_w = ctl.clone();
+            let test_row_w = test_row.clone();
+            let test_btn_w = test_btn.clone();
+            let play_btn_w = play_btn.clone();
+            let level_bar_w = level_bar.clone();
+            let db_label_w = db_label.clone();
+            let last_health = last_health.clone();
+            glib::spawn_future_local(async move {
+                let health = gtk::gio::spawn_blocking(move || inspect_pulse_source(&input))
+                    .await
+                    .ok()
+                    .flatten();
+                let Some(ctl) = ctl_w.upgrade() else {
+                    return;
+                };
+                *last_health.borrow_mut() = health.clone();
+                if !ctl.capturing.get() && !ctl.playing.get() {
+                    if let Some(row) = test_row_w.upgrade() {
+                        row.set_subtitle(&format_idle_subtitle(
+                            health.as_ref(),
+                            ctl.recorded_secs(),
+                        ));
+                    }
+                    if let Some(btn) = test_btn_w.upgrade() {
+                        btn.set_label(&i18n::t("mic_test_start"));
+                        btn.remove_css_class("destructive-action");
+                        btn.add_css_class("suggested-action");
+                    }
+                    if let Some(btn) = play_btn_w.upgrade() {
+                        btn.set_label(&i18n::t("mic_test_play"));
+                        btn.set_sensitive(ctl.has_recording());
+                    }
+                    if let Some(bar) = level_bar_w.upgrade() {
+                        bar.set_value(0.0);
+                    }
+                    if let Some(lbl) = db_label_w.upgrade() {
+                        lbl.set_text("-- dB");
+                    }
+                }
+            });
         })
     };
-    refresh_health();
 
     {
         let ctl = ctl.clone();
@@ -827,7 +864,7 @@ pub fn attach_mic_test_ui(
 
     // Drain worker events on GTK main loop
     {
-        let ctl = ctl.clone();
+        let ctl_weak = Rc::downgrade(&ctl);
         let test_row = test_row.clone();
         let test_btn = test_btn.clone();
         let play_btn = play_btn.clone();
@@ -836,7 +873,11 @@ pub fn attach_mic_test_ui(
         let last_health = last_health.clone();
         let weak_win = win.downgrade();
         glib::spawn_future_local(async move {
+            let mut last_subtitle = String::new();
             while let Ok(ev) = rx.recv().await {
+                let Some(ctl) = ctl_weak.upgrade() else {
+                    break;
+                };
                 if weak_win.upgrade().is_none() {
                     ctl.stop_all();
                     break;
@@ -870,7 +911,10 @@ pub fn attach_mic_test_ui(
                                 &[("secs", &format!("{recorded_secs:.1}"))]
                             )
                         );
-                        test_row.set_subtitle(&status);
+                        if status != last_subtitle {
+                            test_row.set_subtitle(&status);
+                            last_subtitle = status;
+                        }
                         play_btn.set_sensitive(recorded_secs >= 0.2);
                     }
                     MicEvent::CaptureStopped {
@@ -889,12 +933,14 @@ pub fn attach_mic_test_ui(
                         db_label.set_text("-- dB");
                         play_btn.set_sensitive(ctl.has_recording());
                         if let Some(err) = error {
-                            test_row.set_subtitle(&i18n::tf("mic_test_failed", &[("error", &err)]));
+                            let s = i18n::tf("mic_test_failed", &[("error", &err)]);
+                            test_row.set_subtitle(&s);
+                            last_subtitle = s;
                         } else if !ctl.playing.get() {
-                            test_row.set_subtitle(&format_idle_subtitle(
-                                last_health.borrow().as_ref(),
-                                recorded_secs,
-                            ));
+                            let s =
+                                format_idle_subtitle(last_health.borrow().as_ref(), recorded_secs);
+                            test_row.set_subtitle(&s);
+                            last_subtitle = s;
                         }
                     }
                     MicEvent::PlaybackStopped { generation, error } => {
@@ -905,12 +951,16 @@ pub fn attach_mic_test_ui(
                         play_btn.set_label(&i18n::t("mic_test_play"));
                         play_btn.set_sensitive(ctl.has_recording());
                         if let Some(err) = error {
-                            test_row.set_subtitle(&i18n::tf("mic_test_failed", &[("error", &err)]));
+                            let s = i18n::tf("mic_test_failed", &[("error", &err)]);
+                            test_row.set_subtitle(&s);
+                            last_subtitle = s;
                         } else if !ctl.capturing.get() {
-                            test_row.set_subtitle(&format_idle_subtitle(
+                            let s = format_idle_subtitle(
                                 last_health.borrow().as_ref(),
                                 ctl.recorded_secs(),
-                            ));
+                            );
+                            test_row.set_subtitle(&s);
+                            last_subtitle = s;
                         }
                     }
                 }
@@ -922,6 +972,7 @@ pub fn attach_mic_test_ui(
         let ctl = ctl.clone();
         win.connect_close_request(move |_| {
             ctl.stop_all();
+            ctl.tx.close();
             glib::Propagation::Proceed
         });
     }
@@ -1025,5 +1076,20 @@ mod tests {
 
         let muted = parse_source_health_json(json, "usb_mic", None).unwrap();
         assert_eq!(muted.kind(), SourceHealthKind::Muted);
+    }
+
+    #[test]
+    fn pcm_ring_caps_size_and_preserves_newest_tail() {
+        let mut ring = std::collections::VecDeque::new();
+        push_pcm_ring(&mut ring, &[1, 2, 3, 4, 5, 6], 6);
+        assert_eq!(
+            ring.iter().copied().collect::<Vec<_>>(),
+            vec![1, 2, 3, 4, 5, 6]
+        );
+        push_pcm_ring(&mut ring, &[7, 8, 9, 10], 6);
+        assert_eq!(
+            ring.iter().copied().collect::<Vec<_>>(),
+            vec![5, 6, 7, 8, 9, 10]
+        );
     }
 }

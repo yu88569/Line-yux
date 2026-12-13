@@ -106,7 +106,8 @@ pub(super) fn fill_sticker_popover(state: &AppState, result: &serde_json::Value)
         .build();
     tab_scroll.set_child(Some(&tabs));
 
-    let tab_buttons: Rc<RefCell<Vec<gtk::ToggleButton>>> = Rc::new(RefCell::new(Vec::new()));
+    let tab_buttons: Rc<RefCell<Vec<glib::WeakRef<gtk::ToggleButton>>>> =
+        Rc::new(RefCell::new(Vec::new()));
 
     for (idx, pack) in packs.iter().enumerate() {
         let pack_id = pack
@@ -248,8 +249,8 @@ pub(super) fn fill_sticker_popover(state: &AppState, result: &serde_json::Value)
             pages.set_visible_child_name(&page_name);
         }
 
-        let pages_c = pages.clone();
-        let title_c = title.clone();
+        let pages_c = pages.downgrade();
+        let title_c = title.downgrade();
         let tabs_c = tab_buttons.clone();
         let page_name_c = page_name.clone();
         let display_name_c = display_name.clone();
@@ -259,13 +260,17 @@ pub(super) fn fill_sticker_popover(state: &AppState, result: &serde_json::Value)
             if !btn.is_active() {
                 return;
             }
-            for other in tabs_c.borrow().iter() {
-                if other != btn && other.is_active() {
+            for other in tabs_c.borrow().iter().filter_map(|w| w.upgrade()) {
+                if &other != btn && other.is_active() {
                     other.set_active(false);
                 }
             }
-            title_c.set_text(&display_name_c);
-            pages_c.set_visible_child_name(&page_name_c);
+            if let Some(title) = title_c.upgrade() {
+                title.set_text(&display_name_c);
+            }
+            if let Some(pages) = pages_c.upgrade() {
+                pages.set_visible_child_name(&page_name_c);
+            }
             // Decode this pack's thumbs only the first time it is opened.
             if !*loaded_c.borrow() {
                 *loaded_c.borrow_mut() = true;
@@ -275,7 +280,7 @@ pub(super) fn fill_sticker_popover(state: &AppState, result: &serde_json::Value)
             }
         });
 
-        tab_buttons.borrow_mut().push(tab.clone());
+        tab_buttons.borrow_mut().push(tab.downgrade());
         tabs.append(&tab);
     }
 
@@ -724,19 +729,32 @@ pub(super) fn start_record_tick(state: &AppState) {
 }
 
 pub(super) fn stop_ffmpeg_recording(state: &AppState) -> Option<std::time::Instant> {
+    let (started, child) = take_ffmpeg_recording(state);
+    if let Some(mut c) = child {
+        let _ = std::thread::Builder::new()
+            .name("line-rec-reap".into())
+            .spawn(move || {
+                let _ = c.wait();
+            });
+    }
+    started
+}
+
+fn take_ffmpeg_recording(
+    state: &AppState,
+) -> (Option<std::time::Instant>, Option<std::process::Child>) {
     stop_record_tick(state);
     let mut child = state.recording.borrow_mut().take();
     let started = state.recording_started.borrow_mut().take();
-    if let Some(ref mut c) = child {
-        if let Some(mut stdin) = c.stdin.take() {
-            use std::io::Write;
-            let _ = writeln!(stdin, "q");
-            let _ = stdin.flush();
-        }
-        let _ = c.wait();
+    if let Some(ref mut c) = child
+        && let Some(mut stdin) = c.stdin.take()
+    {
+        use std::io::Write;
+        let _ = writeln!(stdin, "q");
+        let _ = stdin.flush();
     }
     state.composer_stack.set_visible_child_name("compose");
-    started
+    (started, child)
 }
 
 /// `send == true` remuxes and uploads; `false` cancels and discards.
@@ -754,82 +772,105 @@ pub(super) fn finish_voice_record(state: &AppState, send: bool) {
         return;
     };
 
-    let started = stop_ffmpeg_recording(state);
+    let (started, mut child) = take_ffmpeg_recording(state);
     let wav = state.data_dir.join("cache/media/voice-out.wav");
     let m4a = state.data_dir.join("cache/media/voice-out.m4a");
 
     if !send {
-        let _ = std::fs::remove_file(&wav);
-        let _ = std::fs::remove_file(&m4a);
+        let wav_rm = wav;
+        let m4a_rm = m4a;
+        let _ = std::thread::Builder::new()
+            .name("line-rec-cancel".into())
+            .spawn(move || {
+                if let Some(ref mut c) = child {
+                    let _ = c.wait();
+                }
+                let _ = std::fs::remove_file(&wav_rm);
+                let _ = std::fs::remove_file(&m4a_rm);
+            });
         state.status.set_text(&crate::i18n::t("voice_cancelled"));
         return;
     }
 
-    let _ = std::fs::remove_file(&m4a);
-    let remux = std::process::Command::new("ffmpeg")
-        .args([
-            "-y",
-            "-i",
-            wav.to_str().unwrap_or(""),
-            "-c:a",
-            "aac",
-            "-b:a",
-            "64k",
-            m4a.to_str().unwrap_or(""),
-        ])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
-    let ok_file = remux.map(|s| s.success()).unwrap_or(false)
-        && m4a.metadata().map(|m| m.len() >= 1024).unwrap_or(false);
-    if !ok_file {
-        toast(state, &crate::i18n::t("voice_record_failed"));
-        return;
-    }
     let duration_ms = started
         .map(|t| t.elapsed().as_millis() as u64)
         .unwrap_or(2000)
         .max(500);
-    match state
-        .sidecar
-        .send_audio(&chat_mid, m4a.to_str().unwrap_or(""), Some(duration_ms))
-    {
-        Ok(id) => {
-            let path_str = m4a.to_string_lossy().to_string();
-            begin_optimistic_send(
-                state,
-                id,
-                &chat_mid,
-                MessageInfo {
-                    reactions: Vec::new(),
-                    id: String::new(),
-                    text: "Voice message".into(),
-                    from: String::new(),
-                    to: chat_mid.clone(),
-                    mine: true,
-                    created_time: now_ms(),
-                    content_type: "AUDIO".into(),
-                    image_path: None,
-                    audio_path: Some(path_str.clone()),
-                    file_name: None,
-                    file_size: None,
-                    file_path: Some(path_str),
-                    duration_ms: Some(duration_ms as i64),
-                    flex: None,
-                    history_cursor: None,
-                    album: None,
-                    reply: None,
-                    location: None,
-                },
-            );
-            show_upload_progress(state, 0.02, &crate::i18n::t("media_uploading"));
-            dismiss_new_marker(state);
-            pin_messages_to_latest(state);
-            state.status.set_text(&crate::i18n::t("voice_sending"));
+    state.status.set_text(&crate::i18n::t("voice_sending"));
+    let state_c = state.clone();
+    glib::spawn_future_local(async move {
+        let wav_bg = wav;
+        let m4a_bg = m4a.clone();
+        let ok_file = gio::spawn_blocking(move || {
+            if let Some(ref mut c) = child {
+                let _ = c.wait();
+            }
+            let _ = std::fs::remove_file(&m4a_bg);
+            let remux = std::process::Command::new("ffmpeg")
+                .args([
+                    "-y",
+                    "-i",
+                    wav_bg.to_str().unwrap_or(""),
+                    "-c:a",
+                    "aac",
+                    "-b:a",
+                    "64k",
+                    m4a_bg.to_str().unwrap_or(""),
+                ])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+            remux.map(|s| s.success()).unwrap_or(false)
+                && m4a_bg.metadata().map(|m| m.len() >= 1024).unwrap_or(false)
+        })
+        .await
+        .unwrap_or(false);
+
+        if !ok_file {
+            toast(&state_c, &crate::i18n::t("voice_record_failed"));
+            return;
         }
-        Err(e) => toast(
-            state,
-            &crate::i18n::tf("send_failed", &[("error", &e.to_string())]),
-        ),
-    }
+        match state_c
+            .sidecar
+            .send_audio(&chat_mid, m4a.to_str().unwrap_or(""), Some(duration_ms))
+        {
+            Ok(id) => {
+                let path_str = m4a.to_string_lossy().to_string();
+                begin_optimistic_send(
+                    &state_c,
+                    id,
+                    &chat_mid,
+                    MessageInfo {
+                        reactions: Vec::new(),
+                        id: String::new(),
+                        text: "Voice message".into(),
+                        from: String::new(),
+                        to: chat_mid.clone(),
+                        mine: true,
+                        created_time: now_ms(),
+                        content_type: "AUDIO".into(),
+                        image_path: None,
+                        audio_path: Some(path_str.clone()),
+                        file_name: None,
+                        file_size: None,
+                        file_path: Some(path_str),
+                        duration_ms: Some(duration_ms as i64),
+                        flex: None,
+                        history_cursor: None,
+                        album: None,
+                        reply: None,
+                        location: None,
+                    },
+                );
+                show_upload_progress(&state_c, 0.02, &crate::i18n::t("media_uploading"));
+                dismiss_new_marker(&state_c);
+                pin_messages_to_latest(&state_c);
+                state_c.status.set_text(&crate::i18n::t("voice_sending"));
+            }
+            Err(e) => toast(
+                &state_c,
+                &crate::i18n::tf("send_failed", &[("error", &e.to_string())]),
+            ),
+        }
+    });
 }

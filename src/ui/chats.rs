@@ -27,7 +27,7 @@ pub(super) fn effective_chat_mute(state: &AppState, mid: &str) -> bool {
     state.config.borrow().chat_muted(mid, server_muted)
 }
 
-pub(super) fn refresh_chat_visibility(state: &AppState) {
+pub(super) fn filter_chat_rows_only(state: &AppState) {
     let query = if *state.sidebar_compact.borrow() {
         state.compact_search_entry.text()
     } else {
@@ -57,6 +57,10 @@ pub(super) fn refresh_chat_visibility(state: &AppState) {
             set_side_state(state, "list", None);
         }
     }
+}
+
+pub(super) fn refresh_chat_visibility(state: &AppState) {
+    filter_chat_rows_only(state);
     categories::refresh_category_badges(state);
     refresh_tray_menu(state);
 }
@@ -755,7 +759,7 @@ fn toggle_chat_mute_for(state: &AppState, mid: &str) {
             .entry(mid.to_string())
             .or_default()
             .muted = Some(next);
-        config.save(&state.data_dir);
+        config.save_async(&state.data_dir);
     }
     if next {
         state
@@ -799,7 +803,7 @@ pub(super) fn set_chat_hidden(state: &AppState, mid: &str, hidden: bool) {
         if hidden && config.last_chat_mid == mid {
             config.last_chat_mid.clear();
         }
-        config.save(&state.data_dir);
+        config.save_async(&state.data_dir);
     }
     if !hidden && !state.chats.borrow().iter().any(|c| c.mid == mid) {
         upsert_chat_row(
@@ -836,7 +840,7 @@ pub(super) fn wire_chat_context_menu(state: &AppState) {
                         let mut config = s.config.borrow_mut();
                         let prefs = config.chat_preferences.entry(mid.to_string()).or_default();
                         prefs.pinned = !prefs.pinned;
-                        config.save(&s.data_dir);
+                        config.save_async(&s.data_dir);
                     }
                     let chats = s.chats.borrow().clone();
                     apply_chats(&s, chats, false);
@@ -948,15 +952,19 @@ pub(super) fn apply_peer_read(state: &AppState, chat_mid: &str, message_id: &str
     if state.current_chat.borrow().as_deref() != Some(chat_mid) {
         return;
     }
-    let times = state.msg_created.borrow().clone();
-    for (id, label) in state.receipt_slots.borrow().iter() {
+    let times = state.msg_created.borrow();
+    let status_read = crate::i18n::t("status_read");
+    state.receipt_slots.borrow_mut().retain(|id, label| {
         if msg_id_le(id, message_id) {
             let ts = times.get(id).copied().unwrap_or(0);
             label.set_text(&format_outgoing_status(true, ts));
-            label.set_tooltip_text(Some(&crate::i18n::t("status_read")));
+            label.set_tooltip_text(Some(&status_read));
             label.add_css_class("line-msg-status-read");
+            false
+        } else {
+            true
         }
-    }
+    });
 }
 
 #[cfg(test)]

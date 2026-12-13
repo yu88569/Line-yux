@@ -1,5 +1,8 @@
 use super::*;
-use crate::chat_categories::{ChatCategory, MAX_CATEGORY_NAME_CHARS, MoveDirection, classify_chat};
+use crate::chat_categories::{
+    BuiltInCategory, ChatCategory, ChatCategoryKind, ChatKind, MAX_CATEGORY_NAME_CHARS,
+    MoveDirection, classify_chat,
+};
 use crate::i18n;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -150,14 +153,43 @@ pub(super) fn refresh_category_badges(state: &AppState) {
     let counts: Vec<(String, i64)> = {
         let cfg = state.config.borrow();
         let chats = state.chats.borrow();
-        cfg.chat_categories
-            .visible_categories()
-            .map(|cat| {
-                let unread = cfg
-                    .chat_categories
-                    .unread_count(cat, &chats, |mid| cfg.chat_hidden(mid));
-                (cat.id.clone(), unread)
+        let visible: Vec<&ChatCategory> = cfg.chat_categories.visible_categories().collect();
+        let custom_sets: Vec<Option<HashSet<&str>>> = visible
+            .iter()
+            .map(|cat| match &cat.kind {
+                ChatCategoryKind::BuiltIn { .. } => None,
+                ChatCategoryKind::Custom { chat_mids, .. } => {
+                    Some(chat_mids.iter().map(String::as_str).collect())
+                }
             })
+            .collect();
+        let mut totals = vec![0i64; visible.len()];
+        for chat in chats.iter() {
+            if chat.unread <= 0 || cfg.chat_hidden(&chat.mid) {
+                continue;
+            }
+            let kind = classify_chat(chat);
+            for (idx, cat) in visible.iter().enumerate() {
+                let matched = match (&cat.kind, &custom_sets[idx]) {
+                    (ChatCategoryKind::BuiltIn { builtin }, _) => match builtin {
+                        BuiltInCategory::All => true,
+                        BuiltInCategory::Friends => kind == ChatKind::Friend,
+                        BuiltInCategory::Groups => kind == ChatKind::Group,
+                        BuiltInCategory::OfficialAccounts => kind == ChatKind::OfficialAccount,
+                        BuiltInCategory::OpenChat => kind == ChatKind::OpenChat,
+                    },
+                    (ChatCategoryKind::Custom { .. }, Some(set)) => set.contains(chat.mid.as_str()),
+                    (ChatCategoryKind::Custom { .. }, None) => false,
+                };
+                if matched {
+                    totals[idx] += chat.unread;
+                }
+            }
+        }
+        visible
+            .into_iter()
+            .zip(totals)
+            .map(|(cat, unread)| (cat.id.clone(), unread))
             .collect()
     };
 
@@ -181,20 +213,32 @@ pub(super) fn refresh_category_badges(state: &AppState) {
 }
 
 pub(super) fn select_category(state: &AppState, id: &str) {
-    let changed = {
+    let active_name = {
         let mut cfg = state.config.borrow_mut();
         if cfg.chat_categories.active_category_id == id {
-            false
+            None
         } else if cfg.chat_categories.set_active(id) {
-            cfg.save(&state.data_dir);
-            true
+            cfg.save_async(&state.data_dir);
+            Some(cfg.chat_categories.active_category().display_name())
         } else {
-            false
+            None
         }
     };
-    if changed {
-        rebuild_category_bar(state);
-        refresh_chat_visibility(state);
+    if let Some(active_name) = active_name {
+        let target_name = format!("cat-tab-{id}");
+        let mut child = state.category_tabs.first_child();
+        while let Some(w) = child {
+            if w.widget_name() == target_name {
+                w.add_css_class("line-cat-tab-active");
+            } else {
+                w.remove_css_class("line-cat-tab-active");
+            }
+            child = w.next_sibling();
+        }
+        state
+            .compact_category_btn
+            .set_tooltip_text(Some(&active_name));
+        filter_chat_rows_only(state);
     }
 }
 

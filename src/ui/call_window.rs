@@ -6,7 +6,113 @@ use libadwaita::ApplicationWindow;
 use libadwaita::prelude::*;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
+
+struct VideoFrameDecoder {
+    slot: Arc<(Mutex<Option<String>>, Condvar, AtomicBool)>,
+}
+
+impl VideoFrameDecoder {
+    fn spawn(name: &str, picture: gtk::Picture, aux_box: gtk::Box, is_local: bool) -> Self {
+        let slot = Arc::new((
+            Mutex::new(None::<String>),
+            Condvar::new(),
+            AtomicBool::new(false),
+        ));
+        let (tx, rx) = async_channel::bounded::<(i32, i32, Vec<u8>)>(1);
+        let worker_slot = slot.clone();
+        let _ = std::thread::Builder::new()
+            .name(name.into())
+            .spawn(move || {
+                let (lock, cv, stopped) = &*worker_slot;
+                loop {
+                    let b64 = {
+                        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while guard.is_none() && !stopped.load(Ordering::Acquire) {
+                            guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                        }
+                        if stopped.load(Ordering::Acquire) {
+                            return;
+                        }
+                        guard.take()
+                    };
+                    let Some(b64) = b64 else {
+                        continue;
+                    };
+                    let raw = glib::base64_decode(&b64);
+                    if raw.is_empty() {
+                        continue;
+                    }
+                    let Ok(img) =
+                        image::load_from_memory_with_format(&raw, image::ImageFormat::Jpeg)
+                    else {
+                        continue;
+                    };
+                    let rgba = img.into_rgba8();
+                    let w = rgba.width() as i32;
+                    let h = rgba.height() as i32;
+                    let _ = tx.try_send((w, h, rgba.into_raw()));
+                }
+            });
+        let pic_weak = picture.downgrade();
+        let box_weak = aux_box.downgrade();
+        glib::spawn_future_local(async move {
+            while let Ok((w, h, rgba)) = rx.recv().await {
+                let Some(pic) = pic_weak.upgrade() else {
+                    break;
+                };
+                let bytes = glib::Bytes::from_owned(rgba);
+                let tex = gdk::MemoryTexture::new(
+                    w,
+                    h,
+                    gdk::MemoryFormat::R8g8b8a8,
+                    &bytes,
+                    (w as usize) * 4,
+                );
+                pic.set_paintable(Some(&tex));
+                if let Some(aux) = box_weak.upgrade() {
+                    aux.set_visible(is_local);
+                }
+            }
+        });
+        Self { slot }
+    }
+
+    fn submit(&self, jpeg_b64: &str) {
+        let (lock, cv, stopped) = &*self.slot;
+        if stopped.load(Ordering::Acquire) {
+            return;
+        }
+        if let Ok(mut guard) = lock.lock() {
+            *guard = Some(jpeg_b64.to_string());
+            cv.notify_one();
+        }
+    }
+
+    fn clear_pending(&self) {
+        let (lock, _, _) = &*self.slot;
+        if let Ok(mut guard) = lock.lock() {
+            *guard = None;
+        }
+    }
+
+    fn stop(&self) {
+        let (lock, cv, stopped) = &*self.slot;
+        stopped.store(true, Ordering::Release);
+        if let Ok(mut guard) = lock.lock() {
+            *guard = None;
+        }
+        cv.notify_all();
+    }
+}
+
+impl Drop for VideoFrameDecoder {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
 
 const READY_PREVIEW_W: i32 = 480;
 const READY_PREVIEW_H: i32 = 270;
@@ -42,6 +148,8 @@ pub struct CallUi {
     pub connected_at: Rc<RefCell<Option<Instant>>>,
     pub tick: Rc<RefCell<Option<glib::SourceId>>>,
     hangup_guard: Rc<RefCell<bool>>,
+    local_decoder: VideoFrameDecoder,
+    remote_decoder: VideoFrameDecoder,
 }
 
 fn peer_initial(peer_name: &str) -> String {
@@ -362,6 +470,19 @@ pub fn open_call_window(
     window.set_content(Some(&root));
     window.present();
 
+    let local_decoder = VideoFrameDecoder::spawn(
+        "line-call-vdec-local",
+        local_pip_picture.clone(),
+        local_pip_box.clone(),
+        true,
+    );
+    let remote_decoder = VideoFrameDecoder::spawn(
+        "line-call-vdec-remote",
+        remote_picture.clone(),
+        remote_placeholder.clone(),
+        false,
+    );
+
     CallUi {
         window,
         avatar_label: avatar,
@@ -393,6 +514,8 @@ pub fn open_call_window(
         connected_at: Rc::new(RefCell::new(None)),
         tick: Rc::new(RefCell::new(None)),
         hangup_guard: Rc::new(RefCell::new(false)),
+        local_decoder,
+        remote_decoder,
     }
 }
 
@@ -431,12 +554,13 @@ pub fn set_video_mode(ui: &CallUi, is_video: bool) {
         "call-start-symbolic"
     });
     ui.window.set_resizable(is_video);
-    ui.window
-        .set_default_size(if is_video { 720 } else { 380 }, if is_video { 620 } else { 560 });
+    ui.window.set_default_size(
+        if is_video { 720 } else { 380 },
+        if is_video { 620 } else { 560 },
+    );
     if !is_video {
         stop_ready_preview(ui);
-        ui.local_pip_picture
-            .set_paintable(None::<&gdk::Paintable>);
+        ui.local_pip_picture.set_paintable(None::<&gdk::Paintable>);
         ui.local_pip_box.set_visible(false);
     }
 }
@@ -459,11 +583,12 @@ pub fn update_video_frame(ui: &CallUi, side: &str, jpeg_b64: Option<&str>, clear
     if cleared || jpeg_b64.is_none_or(str::is_empty) {
         match side {
             "local" => {
-                ui.local_pip_picture
-                    .set_paintable(None::<&gdk::Paintable>);
+                ui.local_decoder.clear_pending();
+                ui.local_pip_picture.set_paintable(None::<&gdk::Paintable>);
                 ui.local_pip_box.set_visible(false);
             }
             "remote" => {
+                ui.remote_decoder.clear_pending();
                 ui.remote_picture.set_paintable(None::<&gdk::Paintable>);
                 ui.remote_placeholder.set_visible(true);
             }
@@ -474,23 +599,9 @@ pub fn update_video_frame(ui: &CallUi, side: &str, jpeg_b64: Option<&str>, clear
     let Some(b64) = jpeg_b64 else {
         return;
     };
-    let raw = glib::base64_decode(b64);
-    if raw.is_empty() {
-        return;
-    }
-    let bytes = glib::Bytes::from_owned(raw);
-    let Ok(tex) = gdk::Texture::from_bytes(&bytes) else {
-        return;
-    };
     match side {
-        "local" => {
-            ui.local_pip_picture.set_paintable(Some(&tex));
-            ui.local_pip_box.set_visible(true);
-        }
-        "remote" => {
-            ui.remote_picture.set_paintable(Some(&tex));
-            ui.remote_placeholder.set_visible(false);
-        }
+        "local" => ui.local_decoder.submit(b64),
+        "remote" => ui.remote_decoder.submit(b64),
         _ => {}
     }
 }
@@ -555,6 +666,8 @@ pub fn stop_timer(ui: &CallUi) {
 
 pub fn close_call_window(ui: &CallUi) {
     *ui.hangup_guard.borrow_mut() = true;
+    ui.local_decoder.stop();
+    ui.remote_decoder.stop();
     stop_ready_preview(ui);
     stop_timer(ui);
     ui.window.close();
@@ -590,8 +703,7 @@ pub fn update_camera_visual(ui: &CallUi, enabled: bool) {
         ui.camera_btn.set_icon_name("camera-disabled-symbolic");
         ui.camera_btn
             .set_tooltip_text(Some(&crate::i18n::t("call_camera_on")));
-        ui.local_pip_picture
-            .set_paintable(None::<&gdk::Paintable>);
+        ui.local_pip_picture.set_paintable(None::<&gdk::Paintable>);
         ui.local_pip_box.set_visible(false);
     }
 }

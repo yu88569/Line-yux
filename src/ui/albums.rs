@@ -48,6 +48,10 @@ struct AlbumModel {
     page: PageState,
     selection: Selection,
     batch: BatchState,
+    closed: bool,
+    download_queue: VecDeque<(AlbumPhoto, gtk::Picture, gtk::Button)>,
+    downloads_in_flight: usize,
+    selection_dirty: bool,
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -275,9 +279,9 @@ pub(super) fn open_album(state: &AppState, album: &AlbumRef) {
     };
     let s = state.clone();
     let ui2 = ui.clone();
-    ui.more.connect_clicked(move |_| request_page(&s, &ui2));
+    let more_sig = ui.more.connect_clicked(move |_| request_page(&s, &ui2));
     let ui2 = ui.clone();
-    ui.select.connect_clicked(move |_| {
+    let select_sig = ui.select.connect_clicked(move |_| {
         {
             let mut model = ui2.model.borrow_mut();
             model.selection = if matches!(model.selection, Selection::Off) {
@@ -293,17 +297,18 @@ pub(super) fn open_album(state: &AppState, album: &AlbumRef) {
     });
     let s = state.clone();
     let ui2 = ui.clone();
-    ui.select_all
+    let select_all_sig = ui
+        .select_all
         .connect_clicked(move |_| select_all_photos(&s, &ui2));
     let s = state.clone();
     let ui2 = ui.clone();
-    ui.copy.connect_clicked(move |_| copy_selected(&s, &ui2));
+    let copy_sig = ui.copy.connect_clicked(move |_| copy_selected(&s, &ui2));
     let s = state.clone();
     let ui2 = ui.clone();
-    ui.save.connect_clicked(move |_| save_selected(&s, &ui2));
+    let save_sig = ui.save.connect_clicked(move |_| save_selected(&s, &ui2));
     let s = state.clone();
     let ui2 = ui.clone();
-    ui.zip.connect_clicked(move |_| {
+    let zip_sig = ui.zip.connect_clicked(move |_| {
         if ui2.model.borrow().batch != BatchState::Idle {
             return;
         }
@@ -311,8 +316,64 @@ pub(super) fn open_album(state: &AppState, album: &AlbumRef) {
         refresh_selection(&ui2);
         advance_album_zip(&s, &ui2);
     });
+    {
+        let model = ui.model.clone();
+        let viewer = ui.viewer.clone();
+        let grid = ui.grid.downgrade();
+        let header_handlers = RefCell::new(vec![
+            (ui.more.downgrade(), more_sig),
+            (ui.select.downgrade(), select_sig),
+            (ui.select_all.downgrade(), select_all_sig),
+            (ui.copy.downgrade(), copy_sig),
+            (ui.save.downgrade(), save_sig),
+            (ui.zip.downgrade(), zip_sig),
+        ]);
+        ui.window.connect_close_request(move |_| {
+            {
+                let mut m = model.borrow_mut();
+                m.closed = true;
+                m.download_queue.clear();
+                m.items.clear();
+            }
+            for (btn_weak, sig) in header_handlers.borrow_mut().drain(..) {
+                if let Some(btn) = btn_weak.upgrade() {
+                    btn.disconnect(sig);
+                }
+            }
+            if let Some(v) = viewer.borrow_mut().take() {
+                v.media.clear();
+            }
+            if let Some(grid) = grid.upgrade() {
+                while let Some(child) = grid.first_child() {
+                    grid.remove(&child);
+                }
+            }
+            glib::Propagation::Proceed
+        });
+    }
     ui.window.present();
     request_page(state, &ui);
+}
+
+fn schedule_refresh_selection(ui: &AlbumGallery) {
+    {
+        let mut model = ui.model.borrow_mut();
+        if model.closed || model.selection_dirty {
+            return;
+        }
+        model.selection_dirty = true;
+    }
+    let ui_c = ui.clone();
+    glib::idle_add_local_once(move || {
+        {
+            let mut model = ui_c.model.borrow_mut();
+            model.selection_dirty = false;
+            if model.closed {
+                return;
+            }
+        }
+        refresh_selection(&ui_c);
+    });
 }
 
 fn refresh_selection(ui: &AlbumGallery) {
@@ -822,9 +883,14 @@ pub(super) fn page_ready(state: &AppState, ui: &AlbumGallery, value: serde_json:
         String::new()
     });
     drop(model);
-    for (photo, picture, button) in downloads {
-        request_photo(state, ui, &photo, &picture, &button);
+    {
+        let mut model = ui.model.borrow_mut();
+        if model.closed {
+            return;
+        }
+        model.download_queue.extend(downloads);
     }
+    pump_album_downloads(state, ui);
     {
         let mut model = ui.model.borrow_mut();
         if model.selecting_all() {
@@ -847,12 +913,53 @@ pub(super) fn page_ready(state: &AppState, ui: &AlbumGallery, value: serde_json:
     advance_album_zip(state, ui);
 }
 
+const MAX_ALBUM_DOWNLOADS_IN_FLIGHT: usize = 4;
+
+fn pump_album_downloads(state: &AppState, ui: &AlbumGallery) {
+    loop {
+        let next = {
+            let mut model = ui.model.borrow_mut();
+            if model.closed || model.downloads_in_flight >= MAX_ALBUM_DOWNLOADS_IN_FLIGHT {
+                None
+            } else {
+                let item = model.download_queue.pop_front();
+                if item.is_some() {
+                    model.downloads_in_flight += 1;
+                }
+                item
+            }
+        };
+        let Some((photo, picture, button)) = next else {
+            break;
+        };
+        dispatch_photo_request(state, ui, &photo, &picture, &button, false);
+    }
+}
+
 fn request_photo(
     state: &AppState,
     ui: &AlbumGallery,
     photo: &AlbumPhoto,
     pic: &gtk::Picture,
     button: &gtk::Button,
+) {
+    {
+        let mut model = ui.model.borrow_mut();
+        if model.closed {
+            return;
+        }
+        model.downloads_in_flight += 1;
+    }
+    dispatch_photo_request(state, ui, photo, pic, button, true);
+}
+
+fn dispatch_photo_request(
+    state: &AppState,
+    ui: &AlbumGallery,
+    photo: &AlbumPhoto,
+    pic: &gtk::Picture,
+    button: &gtk::Button,
+    refresh_now: bool,
 ) {
     if let Some(item) = ui
         .model
@@ -864,7 +971,11 @@ fn request_photo(
         item.download = Download::Loading;
     }
     button.set_sensitive(false);
-    refresh_selection(ui);
+    if refresh_now {
+        refresh_selection(ui);
+    } else {
+        schedule_refresh_selection(ui);
+    }
     match state.sidecar.request("download_album_photo", Some(serde_json::json!({"chatMid":ui.album.chat_mid,"albumId":ui.album.album_id,"oid":photo.oid,"kind":photo.kind}))) {
         Ok(id) => { state.pending.borrow_mut().insert(id, Pending::AlbumPhoto { ui: ui.clone(), photo: photo.clone(), picture: pic.clone(), button: button.clone() }); }
         Err(e) => photo_failed(state, ui, photo, pic, button, &e.to_string()),
@@ -879,21 +990,23 @@ pub(super) fn photo_failed(
     button: &gtk::Button,
     error: &str,
 ) {
-    if let Some(item) = ui
-        .model
-        .borrow_mut()
-        .items
-        .iter_mut()
-        .find(|i| i.photo.oid == photo.oid)
     {
-        item.download = Download::Failed(error.into());
+        let mut model = ui.model.borrow_mut();
+        model.downloads_in_flight = model.downloads_in_flight.saturating_sub(1);
+        if model.closed {
+            return;
+        }
+        if let Some(item) = model.items.iter_mut().find(|i| i.photo.oid == photo.oid) {
+            item.download = Download::Failed(error.into());
+        }
     }
     button.set_label(&crate::i18n::t("album_retry"));
     button.set_tooltip_text(Some(error));
     button.set_sensitive(true);
-    refresh_selection(ui);
+    schedule_refresh_selection(ui);
     refresh_viewer(state, ui);
     advance_album_zip(state, ui);
+    pump_album_downloads(state, ui);
 }
 
 pub(super) fn photo_ready(
@@ -904,14 +1017,19 @@ pub(super) fn photo_ready(
     button: &gtk::Button,
     value: &serde_json::Value,
 ) {
-    if !ui.window.is_visible() {
-        return;
+    {
+        let mut model = ui.model.borrow_mut();
+        model.downloads_in_flight = model.downloads_in_flight.saturating_sub(1);
+        if model.closed || !ui.window.is_visible() {
+            return;
+        }
     }
     let Some(path) = value
         .get("path")
         .and_then(|v| v.as_str())
         .filter(|p| std::path::Path::new(p).is_file())
     else {
+        ui.model.borrow_mut().downloads_in_flight += 1;
         photo_failed(state, ui, photo, picture, button, "Album photo unavailable");
         return;
     };
@@ -930,9 +1048,10 @@ pub(super) fn photo_ready(
     button.set_label(&crate::i18n::t("album_photo_open"));
     button.set_tooltip_text(None);
     button.set_sensitive(true);
-    refresh_selection(ui);
+    schedule_refresh_selection(ui);
     refresh_viewer(state, ui);
     advance_album_zip(state, ui);
+    pump_album_downloads(state, ui);
 }
 
 fn open_item(state: &AppState, ui: &AlbumGallery, index: usize) {

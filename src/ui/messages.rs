@@ -179,7 +179,7 @@ fn apply_messages_inner(state: &AppState, messages: Vec<MessageInfo>, preserve_s
 
     let chat_mid = state.current_chat.borrow().clone();
     let state_c = state.clone();
-    let batch = Rc::new(RefCell::new(messages));
+    let batch = Rc::new(RefCell::new(VecDeque::from(messages)));
     glib::idle_add_local(move || {
         if state_c.history.borrow().generation != generation
             || *state_c.current_chat.borrow() != chat_mid
@@ -193,7 +193,7 @@ fn apply_messages_inner(state: &AppState, messages: Vec<MessageInfo>, preserve_s
             if let Some(position) = saved_position {
                 let restore = state_c.clone();
                 let expected_chat = chat_mid.clone();
-                glib::timeout_add_local_once(std::time::Duration::from_millis(100), move || {
+                glib::timeout_add_local_once(std::time::Duration::from_millis(60), move || {
                     if *restore.current_chat.borrow() == expected_chat
                         && restore.history.borrow().generation == generation
                     {
@@ -210,7 +210,7 @@ fn apply_messages_inner(state: &AppState, messages: Vec<MessageInfo>, preserve_s
                 *state_c.stick_bottom.borrow_mut() = false;
                 let restore = state_c.clone();
                 let expected_chat = chat_mid.clone();
-                glib::timeout_add_local_once(std::time::Duration::from_millis(300), move || {
+                glib::timeout_add_local_once(std::time::Duration::from_millis(80), move || {
                     if *restore.current_chat.borrow() == expected_chat
                         && restore.history.borrow().generation == generation
                     {
@@ -219,7 +219,7 @@ fn apply_messages_inner(state: &AppState, messages: Vec<MessageInfo>, preserve_s
                         }
                         let finish = restore.clone();
                         glib::timeout_add_local_once(
-                            std::time::Duration::from_millis(150),
+                            std::time::Duration::from_millis(60),
                             move || {
                                 if *finish.current_chat.borrow() == expected_chat
                                     && finish.history.borrow().generation == generation
@@ -251,14 +251,21 @@ fn apply_messages_inner(state: &AppState, messages: Vec<MessageInfo>, preserve_s
             }
             return glib::ControlFlow::Break;
         }
-        let chunk: Vec<_> = left.drain(0..take).collect();
-        drop(left);
-        for msg in &chunk {
-            if unread_id.as_deref() == Some(msg.id.as_str()) {
-                ensure_new_message_separator(&state_c);
+        let mut chunk = Vec::with_capacity(take);
+        for _ in 0..take {
+            if let Some(m) = left.pop_front() {
+                chunk.push(m);
             }
-            append_message(&state_c, msg, false);
         }
+        drop(left);
+        state_c.message_list.append_with(|| {
+            for msg in &chunk {
+                if unread_id.as_deref() == Some(msg.id.as_str()) {
+                    ensure_new_message_separator(&state_c);
+                }
+                append_message(&state_c, msg, false);
+            }
+        });
         // Stay on the latest message while rows are still being inserted.
         scroll_messages_to_end(&state_c);
         glib::ControlFlow::Continue
@@ -270,7 +277,7 @@ pub(super) fn append_message(state: &AppState, msg: &MessageInfo, live: bool) {
     if !msg.id.is_empty() && !state.seen_msg_ids.borrow_mut().insert(msg.id.clone()) {
         return;
     }
-    if is_chat_media(msg) {
+    if is_chat_media(msg) && !state.history.borrow().rendering {
         let mut chat_media = state.chat_media.borrow_mut();
         if !chat_media.iter().any(|m| m.id == msg.id) {
             chat_media.push(msg.clone());
@@ -741,23 +748,16 @@ pub(super) fn append_voice_card(
         });
     }
 
-    let duration_ms = if let Some(ms) = msg.duration_ms.filter(|v| *v > 0) {
-        ms as u64
-    } else if has_audio {
-        msg.audio_path
-            .as_deref()
-            .and_then(|p| ffprobe_duration_ms(std::path::Path::new(p)))
-            .unwrap_or(0)
-    } else {
-        0
-    };
-    let dur_txt = if duration_ms > 0 {
-        format_voice_duration(duration_ms)
+    let known_duration = msg.duration_ms.filter(|v| *v > 0).map(|v| v as u64);
+    let duration_ms_cell = Rc::new(std::cell::Cell::new(known_duration.unwrap_or(0)));
+    let dur_txt = if let Some(ms) = known_duration {
+        format_voice_duration(ms)
     } else if has_audio {
         "--:--".into()
     } else {
         crate::i18n::t("loading_voice")
     };
+    let total_label_cell = Rc::new(RefCell::new(dur_txt.clone()));
     let dur = gtk::Label::builder()
         .label(&dur_txt)
         .css_classes(["line-voice-dur"])
@@ -770,8 +770,10 @@ pub(super) fn append_voice_card(
         let dur_btn = dur.clone();
         let progress_btn = progress.clone();
         let msg_id = msg.id.clone();
-        let total_label = dur_txt.clone();
+        let duration_cell = duration_ms_cell.clone();
+        let total_label = total_label_cell.clone();
         play.connect_clicked(move |_| {
+            let label = total_label.borrow().clone();
             toggle_voice_playback(VoicePlaybackRequest {
                 state: &s,
                 msg_id: &msg_id,
@@ -780,8 +782,8 @@ pub(super) fn append_voice_card(
                 wave: &wave_btn,
                 duration_label: &dur_btn,
                 progress: progress_btn.clone(),
-                duration_ms,
-                total_label: &total_label,
+                duration_ms: duration_cell.get(),
+                total_label: &label,
             });
         });
     }
@@ -806,18 +808,37 @@ pub(super) fn append_voice_card(
     bubble.append(&row);
 
     if has_audio && let Some(path) = msg.audio_path.clone() {
-        let wave2 = wave.clone();
+        let needs_duration = known_duration.is_none();
+        let wave2 = wave.downgrade();
+        let dur2 = dur.downgrade();
         let peaks2 = peaks.clone();
-        let (tx, rx) = async_channel::bounded::<Vec<f32>>(1);
+        let duration_cell = duration_ms_cell.clone();
+        let total_label = total_label_cell.clone();
+        let (tx, rx) = async_channel::bounded::<(Vec<f32>, Option<u64>)>(1);
         std::thread::spawn(move || {
-            let extracted = extract_audio_peaks(std::path::Path::new(&path), 36)
-                .unwrap_or_else(|| placeholder_peaks(36));
-            let _ = tx.send_blocking(extracted);
+            let p = std::path::Path::new(&path);
+            let extracted = extract_audio_peaks(p, 36).unwrap_or_else(|| placeholder_peaks(36));
+            let probed = if needs_duration {
+                ffprobe_duration_ms(p)
+            } else {
+                None
+            };
+            let _ = tx.send_blocking((extracted, probed));
         });
         glib::spawn_future_local(async move {
-            if let Ok(extracted) = rx.recv().await {
+            if let Ok((extracted, probed)) = rx.recv().await {
                 *peaks2.borrow_mut() = extracted;
-                wave2.queue_draw();
+                if let Some(wave) = wave2.upgrade() {
+                    wave.queue_draw();
+                }
+                if let Some(ms) = probed.filter(|v| *v > 0) {
+                    let formatted = format_voice_duration(ms);
+                    duration_cell.set(ms);
+                    *total_label.borrow_mut() = formatted.clone();
+                    if let Some(dur) = dur2.upgrade() {
+                        dur.set_text(&formatted);
+                    }
+                }
             }
         });
     }
@@ -893,6 +914,7 @@ pub(super) fn toggle_voice_playback(request: VoicePlaybackRequest<'_>) {
     *state.voice_playback.borrow_mut() = Some(playback);
 
     let s = state.clone();
+    let last_dur_text = RefCell::new(String::new());
     let tick = glib::timeout_add_local(std::time::Duration::from_millis(50), move || {
         let mut slot = s.voice_playback.borrow_mut();
         let Some(pb) = slot.as_mut() else {
@@ -915,11 +937,14 @@ pub(super) fn toggle_voice_playback(request: VoicePlaybackRequest<'_>) {
         let elapsed = pb.started.elapsed().as_millis() as u64;
         let frac = (elapsed as f32 / pb.duration_ms as f32).clamp(0.0, 1.0);
         *pb.progress.borrow_mut() = frac;
-        pb.wave.queue_draw();
+        if pb.wave.is_mapped() {
+            pb.wave.queue_draw();
+        }
         let remain = pb.duration_ms.saturating_sub(elapsed);
-        pb.dur.set_text(&format_voice_duration(remain.max(1)));
-        if frac >= 1.0 {
-            // Duration reached but process still alive — keep waiting for exit.
+        let formatted = format_voice_duration(remain.max(1));
+        if *last_dur_text.borrow() != formatted {
+            pb.dur.set_text(&formatted);
+            *last_dur_text.borrow_mut() = formatted;
         }
         glib::ControlFlow::Continue
     });
@@ -936,7 +961,12 @@ pub(super) fn stop_voice_playback(state: &AppState) {
         tick.remove();
     }
     let _ = pb.child.kill();
-    let _ = pb.child.wait();
+    let mut child = pb.child;
+    let _ = std::thread::Builder::new()
+        .name("line-voice-reap".into())
+        .spawn(move || {
+            let _ = child.wait();
+        });
     *pb.progress.borrow_mut() = 0.0;
     pb.play_btn.set_icon_name("media-playback-start-symbolic");
     pb.play_btn
@@ -1214,7 +1244,11 @@ pub(super) fn attach_audio_to_slot(state: &AppState, message_id: &str, path: &st
             bubble.remove(&widget);
         }
     }
-    let duration_ms = ffprobe_duration_ms(std::path::Path::new(path)).map(|v| v as i64);
+    let duration_ms = state
+        .media_msgs
+        .borrow()
+        .get(message_id)
+        .and_then(|m| m.duration_ms);
     let msg = MessageInfo {
         reactions: Vec::new(),
         id: message_id.to_string(),
@@ -1505,6 +1539,7 @@ pub(super) fn clear_messages(state: &AppState) {
     *state.last_message_id.borrow_mut() = None;
     state.media_queue.borrow_mut().clear();
     *state.media_pumping.borrow_mut() = false;
+    *state.media_in_flight.borrow_mut() = 0;
     *state.new_sep_row.borrow_mut() = None;
     *state.pending_new_below.borrow_mut() = 0;
     state.jump_banner.set_reveal_child(false);
@@ -1666,6 +1701,8 @@ pub(super) fn scroll_messages_to_end(state: &AppState) {
     let state_c = state.clone();
     let chat_mid = state.current_chat.borrow().clone();
     let history_generation = state.history.borrow().generation;
+    let settled_frames = std::cell::Cell::new(0u32);
+    let last_upper = std::cell::Cell::new(-1.0_f64);
     let step = Rc::new(RefCell::new(None::<Rc<dyn Fn(u32)>>));
     let step_fn = {
         let step = step.clone();
@@ -1675,11 +1712,13 @@ pub(super) fn scroll_messages_to_end(state: &AppState) {
                 || *state_c.current_chat.borrow() != chat_mid
                 || state_c.history.borrow().generation != history_generation
             {
+                *step.borrow_mut() = None;
                 return;
             }
             if !*state_c.stick_bottom.borrow() {
                 *state_c.scroll_pinning.borrow_mut() = false;
                 state_c.message_scroll.set_opacity(1.0);
+                *step.borrow_mut() = None;
                 return;
             }
             *state_c.scroll_pinning.borrow_mut() = true;
@@ -1687,11 +1726,18 @@ pub(super) fn scroll_messages_to_end(state: &AppState) {
             snap_adj_to_bottom(&state_c.message_scroll.vadjustment());
 
             let adj = state_c.message_scroll.vadjustment();
-            let target = (adj.upper() - adj.page_size()).max(0.0);
+            let upper = adj.upper();
+            let target = (upper - adj.page_size()).max(0.0);
             let at_bottom = adj.value() + 1.0 >= target;
-            // Keep pinning across delayed ListBox allocation (~0.5–0.7s).
-            // Require a few consecutive at-bottom frames so we don't stop one row short.
-            if attempt >= 48 {
+            let rendering = state_c.history.borrow().rendering;
+            if !rendering && at_bottom && upper > 0.0 && (upper - last_upper.get()).abs() <= 0.5 {
+                settled_frames.set(settled_frames.get().saturating_add(1));
+            } else {
+                settled_frames.set(0);
+                last_upper.set(upper);
+            }
+
+            if attempt >= 30 || (settled_frames.get() >= 3 && attempt >= 3) {
                 *state_c.scroll_pinning.borrow_mut() = false;
                 if *state_c.stick_bottom.borrow() {
                     *state_c.scroll_pinning.borrow_mut() = true;
@@ -1699,24 +1745,16 @@ pub(super) fn scroll_messages_to_end(state: &AppState) {
                     snap_adj_to_bottom(&adj);
                     *state_c.scroll_pinning.borrow_mut() = false;
                 }
-                if !state_c.history.borrow().rendering {
+                if !rendering {
                     state_c.message_scroll.set_opacity(1.0);
                 }
+                *step.borrow_mut() = None;
                 return;
             }
-            if at_bottom && attempt >= 12 {
-                // One more settle pass on the next ticks, then release.
-                if attempt >= 18 {
-                    *state_c.scroll_pinning.borrow_mut() = false;
-                    if !state_c.history.borrow().rendering {
-                        state_c.message_scroll.set_opacity(1.0);
-                    }
-                    return;
-                }
-            }
-            let step = step.clone();
+            let step_next = step.clone();
             glib::timeout_add_local_once(std::time::Duration::from_millis(16), move || {
-                if let Some(f) = step.borrow().as_ref() {
+                let func = step_next.borrow().clone();
+                if let Some(f) = func {
                     f(attempt + 1);
                 }
             });

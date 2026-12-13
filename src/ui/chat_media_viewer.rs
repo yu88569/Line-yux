@@ -295,6 +295,33 @@ fn refresh_chat_media(state: &AppState, viewer: &ChatMediaViewer) {
         }
     }
 
+    // Prefetch adjacent ±1 media items so Left/Right navigation is instant.
+    for neighbor in [
+        selected.checked_sub(1),
+        (selected + 1 < total).then_some(selected + 1),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let candidate = {
+            let model = viewer.0.model.borrow();
+            model
+                .items
+                .get(neighbor)
+                .filter(|it| matches!(it.download, MediaDownload::Idle))
+                .map(|it| it.message.clone())
+        };
+        if let Some(msg) = candidate {
+            if let Some(path) = media::local_media_path(&msg, true) {
+                if let Some(it) = viewer.0.model.borrow_mut().items.get_mut(neighbor) {
+                    it.download = MediaDownload::Ready { path };
+                }
+            } else {
+                request_chat_media_download(state, viewer, neighbor);
+            }
+        }
+    }
+
     let navigation = gtk::Box::new(gtk::Orientation::Horizontal, 12);
     navigation.set_halign(gtk::Align::Center);
     let previous = gtk::Button::from_icon_name("go-previous-symbolic");

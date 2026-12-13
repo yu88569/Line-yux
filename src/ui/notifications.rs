@@ -119,40 +119,105 @@ fn send_desktop_notification(state: &AppState, request: ChatNotification<'_>) {
     }
 }
 
+enum ResolvedSound {
+    Canberra {
+        flag: &'static str,
+        event: &'static str,
+    },
+    Paplay(PathBuf),
+    PwPlay(PathBuf),
+}
+
+fn command_in_path(name: &str) -> bool {
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path_var).any(|dir| dir.join(name).is_file())
+}
+
+fn resolved_notification_sound() -> &'static Option<ResolvedSound> {
+    static RESOLVED: std::sync::OnceLock<Option<ResolvedSound>> = std::sync::OnceLock::new();
+    RESOLVED.get_or_init(|| {
+        if command_in_path("canberra-gtk-play") {
+            return Some(ResolvedSound::Canberra {
+                flag: "-i",
+                event: "message-new-instant",
+            });
+        }
+        let sound_file = ["message-new-instant", "message", "bell"]
+            .into_iter()
+            .find_map(find_xdg_theme_sound)?;
+        if command_in_path("paplay") {
+            return Some(ResolvedSound::Paplay(sound_file));
+        }
+        if command_in_path("pw-play") {
+            return Some(ResolvedSound::PwPlay(sound_file));
+        }
+        None
+    })
+}
+
+fn sound_worker() -> &'static std::sync::mpsc::Sender<f64> {
+    static TX: std::sync::OnceLock<std::sync::mpsc::Sender<f64>> = std::sync::OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<f64>();
+        let _ = std::thread::Builder::new()
+            .name("line-gtk-sound".into())
+            .spawn(move || {
+                while let Ok(mut volume) = rx.recv() {
+                    while let Ok(next) = rx.try_recv() {
+                        volume = next;
+                    }
+                    let Some(resolved) = resolved_notification_sound().as_ref() else {
+                        continue;
+                    };
+                    match resolved {
+                        ResolvedSound::Canberra { flag, event } => {
+                            let ok = std::process::Command::new("canberra-gtk-play")
+                                .args([*flag, *event])
+                                .stdout(std::process::Stdio::null())
+                                .stderr(std::process::Stdio::null())
+                                .status()
+                                .is_ok_and(|s| s.success());
+                            if !ok {
+                                let _ = std::process::Command::new("canberra-gtk-play")
+                                    .args(["--id", "bell"])
+                                    .stdout(std::process::Stdio::null())
+                                    .stderr(std::process::Stdio::null())
+                                    .status();
+                            }
+                        }
+                        ResolvedSound::Paplay(path) => {
+                            let paplay_volume =
+                                ((volume * 65536.0).round() as i32).clamp(0, 130_000);
+                            let _ = std::process::Command::new("paplay")
+                                .args(["--volume", &paplay_volume.to_string()])
+                                .arg(path)
+                                .stdout(std::process::Stdio::null())
+                                .stderr(std::process::Stdio::null())
+                                .status();
+                        }
+                        ResolvedSound::PwPlay(path) => {
+                            let _ = std::process::Command::new("pw-play")
+                                .arg(path)
+                                .stdout(std::process::Stdio::null())
+                                .stderr(std::process::Stdio::null())
+                                .status();
+                        }
+                    }
+                }
+            });
+        tx
+    })
+}
+
 fn play_notification_sound(state: &AppState) {
     let volume = state
         .config
         .borrow()
         .notification_sound_volume
         .clamp(0.0, 2.0);
-    let _ = play_system_event_sound("message-new-instant", volume)
-        || play_system_event_sound("message", volume)
-        || play_system_event_sound("bell", volume);
-}
-
-fn play_system_event_sound(event: &str, volume: f64) -> bool {
-    if std::process::Command::new("canberra-gtk-play")
-        .args(["-i", event])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .is_ok()
-    {
-        return true;
-    }
-    if std::process::Command::new("canberra-gtk-play")
-        .args(["--id", event])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .is_ok()
-    {
-        return true;
-    }
-    let Some(path) = find_xdg_theme_sound(event) else {
-        return false;
-    };
-    play_system_sound_file(&path, volume)
+    let _ = sound_worker().send(volume);
 }
 
 fn xdg_data_dirs() -> Vec<PathBuf> {
@@ -211,24 +276,4 @@ fn find_xdg_theme_sound(event: &str) -> Option<PathBuf> {
         }
     }
     None
-}
-
-fn play_system_sound_file(path: &Path, volume: f64) -> bool {
-    let path = path.to_string_lossy().to_string();
-    let paplay_volume = ((volume * 65536.0).round() as i32).clamp(0, 130_000);
-    if std::process::Command::new("paplay")
-        .args(["--volume", &paplay_volume.to_string(), &path])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .is_ok()
-    {
-        return true;
-    }
-    std::process::Command::new("pw-play")
-        .arg(path)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .is_ok()
 }

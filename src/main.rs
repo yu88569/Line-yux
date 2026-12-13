@@ -18,6 +18,12 @@ fn main() -> Result<()> {
         .unwrap_or_else(|| PathBuf::from("."))
         .join("line-gtk");
     config::ensure_private_dir(&data_dir)?;
+    let log_path = data_dir.join("line-gtk.log");
+    if let Ok(meta) = std::fs::metadata(&log_path)
+        && meta.len() > 5 * 1024 * 1024
+    {
+        let _ = std::fs::write(&log_path, b"");
+    }
     let appender = tracing_appender::rolling::never(&data_dir, "line-gtk.log");
     let (log_writer, _log_guard) = tracing_appender::non_blocking(appender);
     tracing_subscriber::fmt()

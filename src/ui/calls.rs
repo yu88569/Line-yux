@@ -355,30 +355,52 @@ pub(super) fn ensure_call_window(
         }
         {
             let s = state.clone();
+            let timer: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
             ui.mic_vol.connect_value_changed(move |scale| {
                 let g = scale.value();
                 s.config.borrow_mut().call_mic_volume = g;
-                s.config.borrow().save(&s.data_dir);
-                let _ = s.sidecar.call_set_audio(
-                    *s.call_mic_muted.borrow(),
-                    *s.call_deafened.borrow(),
-                    Some(g),
-                    None,
-                );
+                s.config.borrow().save_async(&s.data_dir);
+                if let Some(prev) = timer.borrow_mut().take() {
+                    prev.remove();
+                }
+                let s2 = s.clone();
+                let t2 = timer.clone();
+                let id =
+                    glib::timeout_add_local_once(std::time::Duration::from_millis(50), move || {
+                        *t2.borrow_mut() = None;
+                        let _ = s2.sidecar.call_set_audio(
+                            *s2.call_mic_muted.borrow(),
+                            *s2.call_deafened.borrow(),
+                            Some(g),
+                            None,
+                        );
+                    });
+                *timer.borrow_mut() = Some(id);
             });
         }
         {
             let s = state.clone();
+            let timer: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
             ui.spk_vol.connect_value_changed(move |scale| {
                 let g = scale.value();
                 s.config.borrow_mut().call_spk_volume = g;
-                s.config.borrow().save(&s.data_dir);
-                let _ = s.sidecar.call_set_audio(
-                    *s.call_mic_muted.borrow(),
-                    *s.call_deafened.borrow(),
-                    None,
-                    Some(g),
-                );
+                s.config.borrow().save_async(&s.data_dir);
+                if let Some(prev) = timer.borrow_mut().take() {
+                    prev.remove();
+                }
+                let s2 = s.clone();
+                let t2 = timer.clone();
+                let id =
+                    glib::timeout_add_local_once(std::time::Duration::from_millis(50), move || {
+                        *t2.borrow_mut() = None;
+                        let _ = s2.sidecar.call_set_audio(
+                            *s2.call_mic_muted.borrow(),
+                            *s2.call_deafened.borrow(),
+                            None,
+                            Some(g),
+                        );
+                    });
+                *timer.borrow_mut() = Some(id);
             });
         }
         {

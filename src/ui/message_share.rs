@@ -162,7 +162,13 @@ pub(super) fn collect_ordered_selection(
             continue;
         }
         if let Some(kind) = classify_shareable(fresh) {
-            by_id.insert(id.clone(), ShareSourceItem { msg: fresh.clone(), kind });
+            by_id.insert(
+                id.clone(),
+                ShareSourceItem {
+                    msg: fresh.clone(),
+                    kind,
+                },
+            );
         }
     }
     let mut items: Vec<_> = by_id.into_values().collect();
@@ -536,10 +542,7 @@ pub(super) fn open_multi_share_picker(
     let summary_text = if items.len() == 1 {
         crate::i18n::t("share_selected_summary_one")
     } else {
-        crate::i18n::tf(
-            "share_selected_summary",
-            &[("n", &items.len().to_string())],
-        )
+        crate::i18n::tf("share_selected_summary", &[("n", &items.len().to_string())])
     };
     let summary = gtk::Label::builder()
         .label(summary_text)
@@ -946,13 +949,10 @@ fn advance_batch(state: &AppState, batch_id: u64) {
                 };
                 match req {
                     Ok(req_id) => {
-                        state.pending.borrow_mut().insert(
-                            req_id,
-                            Pending::ShareSend {
-                                batch_id,
-                                chat_mid,
-                            },
-                        );
+                        state
+                            .pending
+                            .borrow_mut()
+                            .insert(req_id, Pending::ShareSend { batch_id, chat_mid });
                         return;
                     }
                     Err(error) => {
@@ -1060,8 +1060,9 @@ pub(super) fn on_item_sent(
         batch.sent_count += 1;
     }
     if state.current_chat.borrow().as_deref() == Some(chat_mid)
-        && let Ok(msg) =
-            serde_json::from_value::<MessageInfo>(result.get("message").cloned().unwrap_or_default())
+        && let Ok(msg) = serde_json::from_value::<MessageInfo>(
+            result.get("message").cloned().unwrap_or_default(),
+        )
     {
         set_msg_state(state, "list", None);
         append_message(state, &msg, true);
@@ -1136,7 +1137,10 @@ pub(super) fn fail_pending_shares(state: &AppState) {
     if had_batches {
         toast(
             state,
-            &crate::i18n::tf("share_failed", &[("error", &crate::i18n::t("protocol_offline"))]),
+            &crate::i18n::tf(
+                "share_failed",
+                &[("error", &crate::i18n::t("protocol_offline"))],
+            ),
         );
     }
 }

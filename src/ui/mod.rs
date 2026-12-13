@@ -71,9 +71,15 @@ pub fn run(repo_root: PathBuf, data_dir: PathBuf) -> Result<()> {
         .flags(gio::ApplicationFlags::FLAGS_NONE)
         .build();
 
+    let main_window = glib::WeakRef::<ApplicationWindow>::new();
     app.connect_activate(move |app| {
-        if let Err(e) = build_ui(app, repo_root.clone(), data_dir.clone()) {
-            eprintln!("failed to start UI: {e:#}");
+        if let Some(window) = main_window.upgrade() {
+            present_window(&window);
+            return;
+        }
+        match build_ui(app, repo_root.clone(), data_dir.clone()) {
+            Ok(window) => main_window.set(Some(&window)),
+            Err(e) => eprintln!("failed to start UI: {e:#}"),
         }
     });
 
@@ -84,18 +90,30 @@ pub fn run(repo_root: PathBuf, data_dir: PathBuf) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 fn build_state(
     app: &Application,
     repo_root: PathBuf,
     data_dir: PathBuf,
     sidecar: Rc<Sidecar>,
 ) -> (AppState, async_channel::Receiver<crate::tray::TrayAction>) {
+    let cfg = AppConfig::load(&data_dir);
+    build_state_with_config(app, repo_root, data_dir, sidecar, cfg, true)
+}
+
+fn build_state_with_config(
+    app: &Application,
+    repo_root: PathBuf,
+    data_dir: PathBuf,
+    sidecar: Rc<Sidecar>,
+    cfg: AppConfig,
+    build_categories: bool,
+) -> (AppState, async_channel::Receiver<crate::tray::TrayAction>) {
     shell::load_css();
     register_app_icons(&repo_root);
-    let config = Rc::new(RefCell::new(AppConfig::load(&data_dir)));
+    let config = Rc::new(RefCell::new(cfg));
     apply_theme(&config.borrow().theme);
     apply_font(&config.borrow().font_family, config.borrow().font_scale);
-    apply_animations(config.borrow().animations);
 
     crate::i18n::set_lang(&repo_root, &config.borrow().language);
 
@@ -210,6 +228,7 @@ fn build_state(
         restored_last_chat: Rc::new(RefCell::new(false)),
         media_queue: Rc::new(RefCell::new(VecDeque::new())),
         media_pumping: Rc::new(RefCell::new(false)),
+        media_in_flight: Rc::new(RefCell::new(0)),
         stick_bottom: Rc::new(RefCell::new(true)),
         scroll_pinning: Rc::new(RefCell::new(false)),
         scroll_pin_gen: Rc::new(RefCell::new(0)),
@@ -306,13 +325,16 @@ fn build_state(
     };
 
     setup_reply_strip(&state);
-    categories::rebuild_category_bar(&state);
+    if build_categories {
+        categories::rebuild_category_bar(&state);
+    }
     (state, tray_rx)
 }
 
-fn build_ui(app: &Application, repo_root: PathBuf, data_dir: PathBuf) -> Result<()> {
-    let sidecar = Rc::new(Sidecar::spawn(&repo_root, &data_dir)?);
-    let (state, tray_rx) = build_state(app, repo_root, data_dir, sidecar);
+fn build_ui(app: &Application, repo_root: PathBuf, data_dir: PathBuf) -> Result<ApplicationWindow> {
+    let cfg = AppConfig::load(&data_dir);
+    let sidecar = Rc::new(Sidecar::spawn_with_config(&repo_root, &data_dir, &cfg)?);
+    let (state, tray_rx) = build_state_with_config(app, repo_root, data_dir, sidecar, cfg, false);
     apply_ui_language(&state);
     apply_ui_motion(&state);
     wire_sidebar(&state);
@@ -327,12 +349,14 @@ fn build_ui(app: &Application, repo_root: PathBuf, data_dir: PathBuf) -> Result<
     {
         let discord = state.discord.clone();
         state.window.connect_destroy(move |_| {
+            crate::config::flush_pending_saves();
             discord.shutdown();
         });
     }
+    let window = state.window.clone();
     pump_tray_actions(state.clone(), tray_rx);
     pump_events(state);
-    Ok(())
+    Ok(window)
 }
 
 const SIDEBAR_MIN_PX: i32 = 80;
@@ -402,8 +426,7 @@ fn sync_tray(state: &AppState) {
             ctl.shutdown();
         }
         // Never leave the app running with no window and no tray.
-        state.window.set_visible(true);
-        state.window.present();
+        present_main_window(state);
     } else if want && has {
         refresh_tray_menu(state);
     }
@@ -569,23 +592,25 @@ fn refresh_tray_menu(state: &AppState) {
         return;
     };
     let muted_until = notifications_muted_until_epoch(state);
-    let mut chats = state.chats.borrow().clone();
-    sort_chats(&mut chats, &state.config.borrow());
-    let recent: Vec<crate::tray::TrayChatItem> = chats
-        .into_iter()
-        .filter(|c| !state.config.borrow().chat_hidden(&c.mid))
+    let cfg = state.config.borrow();
+    let discord_rpc = cfg.discord_rpc;
+    let recent: Vec<crate::tray::TrayChatItem> = state
+        .chats
+        .borrow()
+        .iter()
+        .filter(|c| !cfg.chat_hidden(&c.mid))
         .take(8)
         .map(|c| crate::tray::TrayChatItem {
-            mid: c.mid,
+            mid: c.mid.clone(),
             name: if c.name.is_empty() {
                 "Chat".into()
             } else {
-                c.name
+                c.name.clone()
             },
             unread: c.unread,
         })
         .collect();
-    ctl.set_state(recent, muted_until, state.config.borrow().discord_rpc);
+    ctl.set_state(recent, muted_until, discord_rpc);
 }
 
 fn set_global_notif_mute(state: &AppState, secs: u64) {
@@ -662,9 +687,14 @@ fn pump_tray_actions(state: AppState, rx: async_channel::Receiver<crate::tray::T
     });
 }
 
+fn present_window(window: &ApplicationWindow) {
+    window.set_visible(true);
+    window.unminimize();
+    window.present();
+}
+
 fn present_main_window(state: &AppState) {
-    state.window.set_visible(true);
-    state.window.present();
+    present_window(&state.window);
 }
 
 fn present_and_open_chat(state: &AppState, mid: &str) {
@@ -751,7 +781,7 @@ fn wire_sidebar(state: &AppState) {
                         let mut cfg = s2.config.borrow_mut();
                         if cfg.sidebar_width != width {
                             cfg.sidebar_width = width;
-                            cfg.save(&s2.data_dir);
+                            cfg.save_async(&s2.data_dir);
                         }
                     }
                 },
@@ -849,8 +879,8 @@ fn apply_sidebar_compact(state: &AppState, width: i32) {
         state.side_header.set_visible(!compact);
         state.compact_search_btn.set_visible(compact);
         state.compact_category_btn.set_visible(compact);
+        set_chat_rows_compact(state, compact);
     }
-    set_chat_rows_compact(state, compact);
 }
 
 fn set_chat_rows_compact(state: &AppState, compact: bool) {
@@ -1672,6 +1702,12 @@ fn wire_actions(state: &AppState) {
                     clear_list(&s2.chat_list);
                     clear_messages(&s2);
                     s2.chats.borrow_mut().clear();
+                    s2.chat_avatars.borrow_mut().clear();
+                    s2.chat_previews.borrow_mut().clear();
+                    s2.chat_unread_badges.borrow_mut().clear();
+                    s2.read_upto.borrow_mut().clear();
+                    s2.sender_avatars.borrow_mut().clear_all();
+                    s2.media_ready_paths.borrow_mut().clear();
                     login::show_qr_stage(&s2.login);
                     s2.stack.set_visible_child_name("login");
                     s2.login.hint.set_text(&crate::i18n::t("logged_out_hint"));
@@ -1718,6 +1754,12 @@ fn wire_actions(state: &AppState) {
                     clear_list(&s2.chat_list);
                     clear_messages(&s2);
                     s2.chats.borrow_mut().clear();
+                    s2.chat_avatars.borrow_mut().clear();
+                    s2.chat_previews.borrow_mut().clear();
+                    s2.chat_unread_badges.borrow_mut().clear();
+                    s2.read_upto.borrow_mut().clear();
+                    s2.sender_avatars.borrow_mut().clear_all();
+                    s2.media_ready_paths.borrow_mut().clear();
                     close_active_call_ui(&s2);
                     *s2.pending_call_peer.borrow_mut() = None;
                     *s2.active_call_peer.borrow_mut() = None;
@@ -1765,12 +1807,12 @@ fn wire_actions(state: &AppState) {
 
     let s = state.clone();
     state.search_entry.connect_search_changed(move |_| {
-        refresh_chat_visibility(&s);
+        filter_chat_rows_only(&s);
     });
 
     let s = state.clone();
     state.compact_search_entry.connect_search_changed(move |_| {
-        refresh_chat_visibility(&s);
+        filter_chat_rows_only(&s);
     });
 
     let s = state.clone();
@@ -1953,7 +1995,7 @@ fn open_chat(state: &AppState, chat: &ChatInfo) {
         let mut cfg = state.config.borrow_mut();
         if cfg.last_chat_mid != chat.mid {
             cfg.last_chat_mid = chat.mid.clone();
-            cfg.save(&state.data_dir);
+            cfg.save_async(&state.data_dir);
         }
     }
     *state.stick_bottom.borrow_mut() = true;

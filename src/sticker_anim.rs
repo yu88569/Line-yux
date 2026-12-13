@@ -7,7 +7,7 @@
 
 use gdk_pixbuf::Pixbuf;
 use std::fs::File;
-use std::io::{BufReader, Read};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::sync::{Condvar, Mutex, OnceLock};
 
 #[derive(Clone)]
@@ -56,37 +56,82 @@ fn with_decode_slot<R>(f: impl FnOnce() -> R) -> R {
     out
 }
 
+struct DecodeJob {
+    path: String,
+    max_px: i32,
+    animate: bool,
+    retry_on_miss: bool,
+    tx: async_channel::Sender<Option<AnimFrames>>,
+}
+
+fn decode_pool() -> &'static async_channel::Sender<DecodeJob> {
+    static POOL: OnceLock<async_channel::Sender<DecodeJob>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let (tx, rx) = async_channel::unbounded::<DecodeJob>();
+        for idx in 0..4 {
+            let rx = rx.clone();
+            let _ = std::thread::Builder::new()
+                .name(format!("line-decode-{idx}"))
+                .spawn(move || {
+                    while let Ok(job) = rx.recv_blocking() {
+                        let loaded =
+                            load_scaled(&job.path, job.max_px, job.animate).or_else(|| {
+                                if !job.retry_on_miss {
+                                    return None;
+                                }
+                                std::thread::sleep(std::time::Duration::from_millis(30));
+                                load_scaled(&job.path, job.max_px, job.animate)
+                            });
+                        let _ = job.tx.send_blocking(loaded);
+                    }
+                });
+        }
+        tx
+    })
+}
+
+pub fn spawn_decode(
+    path: String,
+    max_px: i32,
+    animate: bool,
+    retry_on_miss: bool,
+    tx: async_channel::Sender<Option<AnimFrames>>,
+) {
+    let _ = decode_pool().send_blocking(DecodeJob {
+        path,
+        max_px,
+        animate,
+        retry_on_miss,
+        tx,
+    });
+}
+
 pub fn is_apng_file(path: &str) -> bool {
     let Ok(mut f) = File::open(path) else {
         return false;
     };
-    let mut buf = [0u8; 512];
-    let Ok(n) = f.read(&mut buf) else {
-        return false;
-    };
-    if n < 24 || &buf[0..8] != b"\x89PNG\r\n\x1a\n" {
+    let mut sig = [0u8; 8];
+    if f.read_exact(&mut sig).is_err() || &sig != b"\x89PNG\r\n\x1a\n" {
         return false;
     }
-    let mut i = 8usize;
-    while i + 8 <= n {
-        let len = u32::from_be_bytes([buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]) as usize;
-        let ctype = &buf[i + 4..i + 8];
+    let mut hdr = [0u8; 8];
+    for _ in 0..256 {
+        if f.read_exact(&mut hdr).is_err() {
+            return false;
+        }
+        let len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as i64;
+        let ctype = &hdr[4..8];
         if ctype == b"acTL" {
             return true;
         }
         if ctype == b"IDAT" || ctype == b"IEND" {
-            break;
+            return false;
         }
-        let next = i.saturating_add(12).saturating_add(len);
-        if next <= i {
-            break;
+        if f.seek(SeekFrom::Current(len + 4)).is_err() {
+            return false;
         }
-        i = next;
     }
-    let Ok(bytes) = std::fs::read(path) else {
-        return false;
-    };
-    bytes.windows(4).any(|w| w == b"acTL")
+    false
 }
 
 /// Load a chat/sticker image scaled to `max_px`.
@@ -196,10 +241,14 @@ fn decode_apng(path: &str, max_px: i32, animate: bool) -> Option<AnimFrames> {
 
     let mut canvas = vec![0u8; full_w * full_h * 4];
     let mut frames: Vec<RawFrame> = Vec::new();
+    let mut buf: Vec<u8> = Vec::new();
+    let mut rgb_scratch: Vec<u8> = Vec::new();
 
     while let Some(buf_size) = reader.output_buffer_size() {
-        let mut buf = vec![0u8; buf_size];
-        let out = match reader.next_frame(&mut buf) {
+        if buf.len() < buf_size {
+            buf.resize(buf_size, 0);
+        }
+        let out = match reader.next_frame(&mut buf[..buf_size]) {
             Ok(o) => o,
             Err(_) => break,
         };
@@ -241,17 +290,17 @@ fn decode_apng(path: &str, max_px: i32, animate: bool) -> Option<AnimFrames> {
             _ => None,
         };
 
-        let src = match out.color_type {
-            png::ColorType::Rgba => buf[..out.buffer_size()].to_vec(),
+        let src: &[u8] = match out.color_type {
+            png::ColorType::Rgba => &buf[..out.buffer_size()],
             png::ColorType::Rgb => {
-                let mut rgba = vec![0u8; fw * fh * 4];
+                rgb_scratch.resize(fw * fh * 4, 255);
                 for i in 0..fw * fh {
-                    rgba[i * 4] = buf[i * 3];
-                    rgba[i * 4 + 1] = buf[i * 3 + 1];
-                    rgba[i * 4 + 2] = buf[i * 3 + 2];
-                    rgba[i * 4 + 3] = 255;
+                    rgb_scratch[i * 4] = buf[i * 3];
+                    rgb_scratch[i * 4 + 1] = buf[i * 3 + 1];
+                    rgb_scratch[i * 4 + 2] = buf[i * 3 + 2];
+                    rgb_scratch[i * 4 + 3] = 255;
                 }
-                rgba
+                &rgb_scratch[..fw * fh * 4]
             }
             _ => continue,
         };
@@ -299,9 +348,13 @@ fn decode_apng(path: &str, max_px: i32, animate: bool) -> Option<AnimFrames> {
             };
             ((fc.delay_num as u32) * 1000 / den).clamp(20, 5000)
         };
-        // Scale immediately so we never retain a full-res frame list in RAM.
+        // Scale immediately without cloning full-res canvas first.
         let rgba = if tw != full_w as u32 || th != full_h as u32 {
-            let img = image::RgbaImage::from_raw(full_w as u32, full_h as u32, canvas.clone())?;
+            let img = image::ImageBuffer::<image::Rgba<u8>, &[u8]>::from_raw(
+                full_w as u32,
+                full_h as u32,
+                canvas.as_slice(),
+            )?;
             image::imageops::resize(&img, tw, th, image::imageops::FilterType::Triangle).into_raw()
         } else {
             canvas.clone()
@@ -364,5 +417,44 @@ fn expand_to_rgba(
             Some(rgba)
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn chunk(ctype: &[u8; 4], data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(12 + data.len());
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(ctype);
+        out.extend_from_slice(data);
+        out.extend_from_slice(&[0u8; 4]);
+        out
+    }
+
+    #[test]
+    fn is_apng_stops_at_idat_and_ignores_trailing_actl_bytes() {
+        let dir = std::env::temp_dir().join(format!("line-gtk-apng-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let static_path = dir.join("static.png");
+        let mut static_png = b"\x89PNG\r\n\x1a\n".to_vec();
+        static_png.extend_from_slice(&chunk(b"IHDR", &[0u8; 13]));
+        // Embed literal "acTL" inside IDAT payload; static PNG must still return false.
+        static_png.extend_from_slice(&chunk(b"IDAT", b"xxxxacTLxxxx"));
+        static_png.extend_from_slice(&chunk(b"IEND", &[]));
+        std::fs::write(&static_path, &static_png).unwrap();
+        assert!(!is_apng_file(&static_path.to_string_lossy()));
+
+        let apng_path = dir.join("anim.png");
+        let mut apng = b"\x89PNG\r\n\x1a\n".to_vec();
+        apng.extend_from_slice(&chunk(b"IHDR", &[0u8; 13]));
+        apng.extend_from_slice(&chunk(b"acTL", &[0, 0, 0, 2, 0, 0, 0, 0]));
+        apng.extend_from_slice(&chunk(b"IDAT", &[0u8; 4]));
+        apng.extend_from_slice(&chunk(b"IEND", &[]));
+        std::fs::write(&apng_path, &apng).unwrap();
+        assert!(is_apng_file(&apng_path.to_string_lossy()));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

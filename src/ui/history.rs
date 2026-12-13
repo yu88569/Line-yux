@@ -14,6 +14,8 @@ pub(super) enum LoadPhase {
 pub(super) struct ChatHistory {
     pub chat_mid: String,
     pub messages: Vec<MessageInfo>,
+    index: HashMap<String, usize>,
+    oldest_key: Option<(u128, u128)>,
     pub before: Option<HistoryCursor>,
     pub phase: LoadPhase,
     pub generation: u64,
@@ -57,36 +59,48 @@ pub(super) fn interrupted(state: &AppState) {
     update_status(state);
 }
 
-pub(super) fn observe(state: &AppState, message: &MessageInfo) {
-    ensure_chat(state);
-    let mut history = state.history.borrow_mut();
-    if let Some(old) = history.messages.iter_mut().find(|m| m.id == message.id) {
-        *old = message.clone();
-    } else {
-        history.messages.push(message.clone());
-    }
-    let oldest = history
-        .messages
-        .iter()
-        .filter(|m| m.history_cursor.is_some())
-        .min_by_key(|m| {
-            let cursor = m.history_cursor.as_ref().unwrap();
-            (
-                cursor.delivered_time.parse::<u128>().unwrap_or(u128::MAX),
-                cursor.message_id.parse::<u128>().unwrap_or(u128::MAX),
-            )
-        });
-    if let Some(oldest) = oldest {
-        history.before = oldest.history_cursor.clone();
+fn cursor_key(cursor: &HistoryCursor) -> (u128, u128) {
+    (
+        cursor.delivered_time.parse::<u128>().unwrap_or(u128::MAX),
+        cursor.message_id.parse::<u128>().unwrap_or(u128::MAX),
+    )
+}
+
+impl ChatHistory {
+    pub(super) fn observe_message(&mut self, message: &MessageInfo) {
+        if let Some(&idx) = self.index.get(&message.id) {
+            self.messages[idx] = message.clone();
+        } else {
+            let idx = self.messages.len();
+            self.index.insert(message.id.clone(), idx);
+            self.messages.push(message.clone());
+        }
+        if let Some(cursor) = message.history_cursor.as_ref() {
+            let key = cursor_key(cursor);
+            if self.oldest_key.is_none_or(|cur| key < cur) {
+                self.oldest_key = Some(key);
+                self.before = Some(cursor.clone());
+            }
+        }
     }
 }
 
+pub(super) fn observe(state: &AppState, message: &MessageInfo) {
+    ensure_chat(state);
+    state.history.borrow_mut().observe_message(message);
+}
+
 pub(super) fn merge_current(state: &AppState, incoming: Vec<MessageInfo>) -> Vec<MessageInfo> {
-    let mut merged = state.history.borrow().messages.clone();
+    let history = state.history.borrow();
+    let mut merged = history.messages.clone();
+    let mut idx_map = history.index.clone();
+    drop(history);
     for message in incoming {
-        if let Some(old) = merged.iter_mut().find(|m| m.id == message.id) {
-            *old = message;
+        if let Some(&idx) = idx_map.get(&message.id) {
+            merged[idx] = message;
         } else {
+            let idx = merged.len();
+            idx_map.insert(message.id.clone(), idx);
             merged.push(message);
         }
     }
@@ -336,4 +350,34 @@ pub(super) fn received(state: &AppState, id: u64, chat_mid: &str, result: &serde
         "messages_count",
         &[("n", &state.history.borrow().messages.len().to_string())],
     ));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn msg(id: &str, delivered: &str) -> MessageInfo {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "historyCursor": { "messageId": id, "deliveredTime": delivered }
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn observe_message_tracks_oldest_cursor_and_dedupes() {
+        let mut h = ChatHistory::default();
+        h.observe_message(&msg("200", "2000"));
+        h.observe_message(&msg("100", "1000"));
+        h.observe_message(&msg("300", "3000"));
+        assert_eq!(h.messages.len(), 3);
+        assert_eq!(h.before.as_ref().unwrap().message_id, "100");
+        assert_eq!(h.before.as_ref().unwrap().delivered_time, "1000");
+
+        let mut updated = msg("200", "2000");
+        updated.text = "edited".into();
+        h.observe_message(&updated);
+        assert_eq!(h.messages.len(), 3);
+        assert_eq!(h.messages[0].text, "edited");
+    }
 }

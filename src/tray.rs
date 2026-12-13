@@ -23,15 +23,24 @@ pub enum TrayAction {
     ToggleDiscordRpc,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrayChatItem {
     pub mid: String,
     pub name: String,
     pub unread: i64,
 }
 
+enum TrayCmd {
+    Update {
+        recent: Vec<TrayChatItem>,
+        muted_until_epoch: i64,
+        discord_rpc: bool,
+    },
+    Shutdown,
+}
+
 pub struct TrayController {
-    handle: ksni::blocking::Handle<LineTray>,
+    cmd_tx: std::sync::mpsc::Sender<TrayCmd>,
 }
 
 struct LineTray {
@@ -281,30 +290,83 @@ impl ksni::Tray for LineTray {
 
 impl TrayController {
     pub fn spawn(tx: Sender<TrayAction>) -> Option<Self> {
-        let tray = LineTray {
-            tx,
-            recent: Vec::new(),
-            muted_until_epoch: 0,
-            discord_rpc: true,
-        };
-        match tray.spawn() {
-            Ok(handle) => Some(Self { handle }),
+        let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<TrayCmd>();
+        let spawned = std::thread::Builder::new()
+            .name("line-gtk-tray".into())
+            .spawn(move || {
+                let tray = LineTray {
+                    tx,
+                    recent: Vec::new(),
+                    muted_until_epoch: 0,
+                    discord_rpc: false,
+                };
+                let handle = match tray.spawn() {
+                    Ok(h) => h,
+                    Err(e) => {
+                        eprintln!("tray unavailable: {e}");
+                        return;
+                    }
+                };
+                let mut last_applied: Option<(Vec<TrayChatItem>, i64, bool)> = None;
+                while let Ok(cmd) = cmd_rx.recv() {
+                    let mut latest = match cmd {
+                        TrayCmd::Update {
+                            recent,
+                            muted_until_epoch,
+                            discord_rpc,
+                        } => Some((recent, muted_until_epoch, discord_rpc)),
+                        TrayCmd::Shutdown => {
+                            handle.shutdown().wait();
+                            return;
+                        }
+                    };
+                    while let Ok(next) = cmd_rx.try_recv() {
+                        match next {
+                            TrayCmd::Update {
+                                recent,
+                                muted_until_epoch,
+                                discord_rpc,
+                            } => latest = Some((recent, muted_until_epoch, discord_rpc)),
+                            TrayCmd::Shutdown => {
+                                handle.shutdown().wait();
+                                return;
+                            }
+                        }
+                    }
+                    if let Some((recent, muted_until_epoch, discord_rpc)) = latest {
+                        if last_applied.as_ref().is_some_and(|prev| {
+                            prev.0 == recent && prev.1 == muted_until_epoch && prev.2 == discord_rpc
+                        }) {
+                            continue;
+                        }
+                        last_applied = Some((recent.clone(), muted_until_epoch, discord_rpc));
+                        let _ = handle.update(|tray| {
+                            tray.recent = recent;
+                            tray.muted_until_epoch = muted_until_epoch;
+                            tray.discord_rpc = discord_rpc;
+                        });
+                    }
+                }
+                handle.shutdown().wait();
+            });
+        match spawned {
+            Ok(_) => Some(Self { cmd_tx }),
             Err(e) => {
-                eprintln!("tray unavailable: {e}");
+                eprintln!("tray worker failed: {e}");
                 None
             }
         }
     }
 
     pub fn set_state(&self, recent: Vec<TrayChatItem>, muted_until_epoch: i64, discord_rpc: bool) {
-        let _ = self.handle.update(|tray| {
-            tray.recent = recent;
-            tray.muted_until_epoch = muted_until_epoch;
-            tray.discord_rpc = discord_rpc;
+        let _ = self.cmd_tx.send(TrayCmd::Update {
+            recent,
+            muted_until_epoch,
+            discord_rpc,
         });
     }
 
     pub fn shutdown(self) {
-        self.handle.shutdown().wait();
+        let _ = self.cmd_tx.send(TrayCmd::Shutdown);
     }
 }

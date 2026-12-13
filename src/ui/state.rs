@@ -90,6 +90,7 @@ pub(super) struct AppState {
     pub restored_last_chat: Rc<RefCell<bool>>,
     pub media_queue: Rc<RefCell<VecDeque<(String, String)>>>,
     pub media_pumping: Rc<RefCell<bool>>,
+    pub media_in_flight: Rc<RefCell<u8>>,
     pub stick_bottom: Rc<RefCell<bool>>,
     pub scroll_pinning: Rc<RefCell<bool>>,
     pub scroll_pin_gen: Rc<RefCell<u64>>,

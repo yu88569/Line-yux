@@ -1,8 +1,8 @@
-use super::*;
 use super::message_share::{
     ShareMediaType, ShareSelection, ShareableKind, classify_shareable, collect_ordered_selection,
     resolve_share_filename,
 };
+use super::*;
 use std::collections::{HashMap, HashSet};
 
 fn msg_from_json(value: serde_json::Value) -> MessageInfo {
@@ -165,7 +165,10 @@ fn collect_ordered_selection_sorts_chronologically_dedupes_and_merges_fresh_medi
     let ordered = collect_ordered_selection(&messages, &fresh, &selected);
     let ids: Vec<&str> = ordered.iter().map(|item| item.msg.id.as_str()).collect();
     assert_eq!(ids, vec!["10", "20", "30"]);
-    assert_eq!(ordered[1].msg.file_path.as_deref(), Some("/tmp/20.full.png"));
+    assert_eq!(
+        ordered[1].msg.file_path.as_deref(),
+        Some("/tmp/20.full.png")
+    );
     assert_eq!(ordered[1].msg.file_name.as_deref(), Some("slip.png"));
 }
 
@@ -216,7 +219,10 @@ fn share_i18n_keys_exist_in_thai_and_english() {
         for key in keys {
             let value = bundle.t(key);
             assert_ne!(value, key, "missing translation for {key} in {lang}");
-            assert!(!value.trim().is_empty(), "empty translation for {key} in {lang}");
+            assert!(
+                !value.trim().is_empty(),
+                "empty translation for {key} in {lang}"
+            );
         }
     }
 }
@@ -337,7 +343,10 @@ fn gtk_message_share_selects_filters_and_sends_chronologically() {
         language: "en".into(),
         ..AppConfig::default()
     };
-    cfg.chat_preferences.entry(beta_mid.into()).or_default().pinned = true;
+    cfg.chat_preferences
+        .entry(beta_mid.into())
+        .or_default()
+        .pinned = true;
     cfg.chat_preferences
         .entry(hidden_mid.into())
         .or_default()
@@ -368,10 +377,22 @@ fn gtk_message_share_selects_filters_and_sends_chronologically() {
     apply_chats(
         &state,
         vec![
-            serde_json::from_value(serde_json::json!({"mid": source_mid, "name": "Source Chat", "lastActivity": 300})).unwrap(),
-            serde_json::from_value(serde_json::json!({"mid": alpha_mid, "name": "Alpha Friend", "lastActivity": 200})).unwrap(),
-            serde_json::from_value(serde_json::json!({"mid": beta_mid, "name": "Beta Pinned", "lastActivity": 100})).unwrap(),
-            serde_json::from_value(serde_json::json!({"mid": hidden_mid, "name": "Hidden Chat", "lastActivity": 999})).unwrap(),
+            serde_json::from_value(
+                serde_json::json!({"mid": source_mid, "name": "Source Chat", "lastActivity": 300}),
+            )
+            .unwrap(),
+            serde_json::from_value(
+                serde_json::json!({"mid": alpha_mid, "name": "Alpha Friend", "lastActivity": 200}),
+            )
+            .unwrap(),
+            serde_json::from_value(
+                serde_json::json!({"mid": beta_mid, "name": "Beta Pinned", "lastActivity": 100}),
+            )
+            .unwrap(),
+            serde_json::from_value(
+                serde_json::json!({"mid": hidden_mid, "name": "Hidden Chat", "lastActivity": 999}),
+            )
+            .unwrap(),
         ],
         false,
     );
@@ -473,11 +494,7 @@ fn gtk_message_share_selects_filters_and_sends_chronologically() {
 
     let popover = descendants(&text_bubble)
         .into_iter()
-        .find_map(|w| {
-            w.downcast::<gtk::Popover>()
-                .ok()
-                .filter(|p| p.is_visible())
-        })
+        .find_map(|w| w.downcast::<gtk::Popover>().ok().filter(|p| p.is_visible()))
         .expect("right-click opens message menu popover");
     let share_menu_btn = descendants(popover.upcast_ref())
         .into_iter()
@@ -495,7 +512,10 @@ fn gtk_message_share_selects_filters_and_sends_chronologically() {
         state.composer_stack.visible_child_name().as_deref(),
         Some("share")
     );
-    assert_eq!(state.share_confirm_btn.label().as_deref(), Some("Share (1)"));
+    assert_eq!(
+        state.share_confirm_btn.label().as_deref(),
+        Some("Share (1)")
+    );
     assert!(state.share_confirm_btn.is_sensitive());
 
     // Exactly 6 shareable rows have visible checkboxes; non-shareable have none.
@@ -507,7 +527,10 @@ fn gtk_message_share_selects_filters_and_sends_chronologically() {
             .filter_map(|w| w.downcast::<gtk::CheckButton>().ok())
             .find(|c| c.has_css_class("line-msg-select-check"))
             .unwrap();
-        assert!(check.is_visible(), "row {id} should show selection checkbox");
+        assert!(
+            check.is_visible(),
+            "row {id} should show selection checkbox"
+        );
         visible_checks += 1;
     }
     assert_eq!(visible_checks, 6);
@@ -535,14 +558,15 @@ fn gtk_message_share_selects_filters_and_sends_chronologically() {
         .unwrap();
     row_click.emit_by_name::<()>("pressed", &[&1i32, &200.0_f64, &12.0_f64]);
     drain();
-    assert_eq!(state.share_confirm_btn.label().as_deref(), Some("Share (2)"));
+    assert_eq!(
+        state.share_confirm_btn.label().as_deref(),
+        Some("Share (2)")
+    );
     assert!(!gtk::Window::list_toplevels().into_iter().any(|w| {
-        w.downcast::<gtk::Window>()
-            .ok()
-            .is_some_and(|win| {
-                win.is_visible()
-                    && win.title().as_deref() == Some(crate::i18n::t("media_viewer_title").as_str())
-            })
+        w.downcast::<gtk::Window>().ok().is_some_and(|win| {
+            win.is_visible()
+                && win.title().as_deref() == Some(crate::i18n::t("media_viewer_title").as_str())
+        })
     }));
 
     // 3) Direct checkbox toggle works once (no double-toggle) and unchecking all disables Share.
@@ -553,7 +577,10 @@ fn gtk_message_share_selects_filters_and_sends_chronologically() {
         .unwrap();
     img_check.set_active(false);
     drain();
-    assert_eq!(state.share_confirm_btn.label().as_deref(), Some("Share (1)"));
+    assert_eq!(
+        state.share_confirm_btn.label().as_deref(),
+        Some("Share (1)")
+    );
     let text_check = descendants(&text_row)
         .into_iter()
         .filter_map(|w| w.downcast::<gtk::CheckButton>().ok())
@@ -635,7 +662,10 @@ fn gtk_message_share_selects_filters_and_sends_chronologically() {
         row_names.push(label.text().to_string());
         idx += 1;
     }
-    assert_eq!(row_names, vec!["Beta Pinned", "Source Chat", "Alpha Friend"]);
+    assert_eq!(
+        row_names,
+        vec!["Beta Pinned", "Source Chat", "Alpha Friend"]
+    );
 
     let search = descendants(picker_win.upcast_ref())
         .into_iter()
@@ -677,7 +707,11 @@ fn gtk_message_share_selects_filters_and_sends_chronologically() {
         .find(|b| b.label().as_deref() == Some("ส่ง (2)"))
         .expect("picker send button displays count");
     assert!(send_btn.is_sensitive());
-    render_widget_png(&picker_win, picker_win.upcast_ref(), "/tmp/line-gtk-share-picker.png");
+    render_widget_png(
+        &picker_win,
+        picker_win.upcast_ref(),
+        "/tmp/line-gtk-share-picker.png",
+    );
 
     // 8) Click Send: closes picker, exits selection mode, stays in source chat, prepares uncached image then sends sequentially.
     send_btn.emit_clicked();
@@ -701,14 +735,46 @@ fn gtk_message_share_selects_filters_and_sends_chronologically() {
 
     // Next 4 sends to Beta Pinned (row 0), then 4 sends to Alpha Friend (row 1).
     let expected_sends = [
-        (beta_mid, "send_message", serde_json::json!({"chatMid": beta_mid, "text": "First text message"})),
-        (beta_mid, "send_media", serde_json::json!({"chatMid": beta_mid, "filePath": full_png, "oType": "image", "fileName": "1002.png"})),
-        (beta_mid, "send_media", serde_json::json!({"chatMid": beta_mid, "filePath": cached_file, "oType": "file", "fileName": "สลิปโอนเงิน.pdf"})),
-        (beta_mid, "send_location", serde_json::json!({"chatMid": beta_mid, "location": {"title": "Siam", "address": "Bangkok", "latitude": 13.7465, "longitude": 100.5347}})),
-        (alpha_mid, "send_message", serde_json::json!({"chatMid": alpha_mid, "text": "First text message"})),
-        (alpha_mid, "send_media", serde_json::json!({"chatMid": alpha_mid, "filePath": full_png, "oType": "image", "fileName": "1002.png"})),
-        (alpha_mid, "send_media", serde_json::json!({"chatMid": alpha_mid, "filePath": cached_file, "oType": "file", "fileName": "สลิปโอนเงิน.pdf"})),
-        (alpha_mid, "send_location", serde_json::json!({"chatMid": alpha_mid, "location": {"title": "Siam", "address": "Bangkok", "latitude": 13.7465, "longitude": 100.5347}})),
+        (
+            beta_mid,
+            "send_message",
+            serde_json::json!({"chatMid": beta_mid, "text": "First text message"}),
+        ),
+        (
+            beta_mid,
+            "send_media",
+            serde_json::json!({"chatMid": beta_mid, "filePath": full_png, "oType": "image", "fileName": "1002.png"}),
+        ),
+        (
+            beta_mid,
+            "send_media",
+            serde_json::json!({"chatMid": beta_mid, "filePath": cached_file, "oType": "file", "fileName": "สลิปโอนเงิน.pdf"}),
+        ),
+        (
+            beta_mid,
+            "send_location",
+            serde_json::json!({"chatMid": beta_mid, "location": {"title": "Siam", "address": "Bangkok", "latitude": 13.7465, "longitude": 100.5347}}),
+        ),
+        (
+            alpha_mid,
+            "send_message",
+            serde_json::json!({"chatMid": alpha_mid, "text": "First text message"}),
+        ),
+        (
+            alpha_mid,
+            "send_media",
+            serde_json::json!({"chatMid": alpha_mid, "filePath": full_png, "oType": "image", "fileName": "1002.png"}),
+        ),
+        (
+            alpha_mid,
+            "send_media",
+            serde_json::json!({"chatMid": alpha_mid, "filePath": cached_file, "oType": "file", "fileName": "สลิปโอนเงิน.pdf"}),
+        ),
+        (
+            alpha_mid,
+            "send_location",
+            serde_json::json!({"chatMid": alpha_mid, "location": {"title": "Siam", "address": "Bangkok", "latitude": 13.7465, "longitude": 100.5347}}),
+        ),
     ];
 
     for (idx, (_mid, method, params)) in expected_sends.iter().enumerate() {

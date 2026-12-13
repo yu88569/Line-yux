@@ -4,7 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
-static LANG: RwLock<Option<I18n>> = RwLock::new(None);
+static LANG: RwLock<Option<(String, I18n)>> = RwLock::new(None);
 
 #[derive(Debug, Clone, Default)]
 pub struct I18n {
@@ -60,15 +60,26 @@ fn read_map(path: &Path) -> Option<HashMap<String, String>> {
 }
 
 pub fn set_lang(repo_root: &Path, code: &str) {
-    let i18n = I18n::load(repo_root, code);
+    let normalized = if code == "th" || code == "thai" {
+        "th"
+    } else {
+        "en"
+    };
+    if let Ok(g) = LANG.read()
+        && let Some((cur, _)) = g.as_ref()
+        && cur == normalized
+    {
+        return;
+    }
+    let i18n = I18n::load(repo_root, normalized);
     if let Ok(mut g) = LANG.write() {
-        *g = Some(i18n);
+        *g = Some((normalized.to_string(), i18n));
     }
 }
 
 pub fn t(key: &str) -> String {
     if let Ok(g) = LANG.read()
-        && let Some(i) = g.as_ref()
+        && let Some((_, i)) = g.as_ref()
     {
         return i.t(key);
     }
@@ -77,7 +88,7 @@ pub fn t(key: &str) -> String {
 
 pub fn tf(key: &str, pairs: &[(&str, &str)]) -> String {
     if let Ok(g) = LANG.read()
-        && let Some(i) = g.as_ref()
+        && let Some((_, i)) = g.as_ref()
     {
         return i.tf(key, pairs);
     }

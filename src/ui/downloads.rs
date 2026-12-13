@@ -90,7 +90,7 @@ pub(super) fn write_album_zip(
         })
         .unwrap_or_else(|| Err(std::io::Error::other("No unused album ZIP filename")))?;
     let result = (|| -> anyhow::Result<()> {
-        let mut archive = zip::ZipWriter::new(output);
+        let mut archive = zip::ZipWriter::new(std::io::BufWriter::new(output));
         let options = zip::write::SimpleFileOptions::default()
             .compression_method(zip::CompressionMethod::Stored)
             .large_file(true);
@@ -104,7 +104,9 @@ pub(super) fn write_album_zip(
             archive.start_file(&name, options)?;
             std::io::copy(&mut source, &mut archive)?;
         }
-        archive.finish()?.sync_all()?;
+        let mut writer = archive.finish()?;
+        std::io::Write::flush(&mut writer)?;
+        writer.into_inner()?.sync_all()?;
         Ok(())
     })();
     if let Err(error) = result {

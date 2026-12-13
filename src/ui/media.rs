@@ -160,9 +160,9 @@ pub(super) fn image_looks_low_res(path: &str) -> bool {
     if is_thumb_media_path(path) {
         return true;
     }
-    match gdk_pixbuf::Pixbuf::from_file(path) {
-        Ok(pb) => pb.width() <= 512 && pb.height() <= 512,
-        Err(_) => false,
+    match gdk_pixbuf::Pixbuf::file_info(path) {
+        Some((_, width, height)) => width <= 512 && height <= 512,
+        None => false,
     }
 }
 
@@ -574,7 +574,61 @@ pub(super) fn show_media_save_dialog(
             if let Some(parent) = dest.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
-            copy_media_to_dest(&s, &src, &dest, message_id.as_deref());
+            let s_copy = s.clone();
+            let src_copy = src.clone();
+            let dest_copy = dest.clone();
+            let msg_id = message_id.clone();
+            glib::spawn_future_local(async move {
+                let src_bg = src_copy.clone();
+                let dest_bg = dest_copy.clone();
+                let copied = gio::spawn_blocking(move || std::fs::copy(&src_bg, &dest_bg))
+                    .await
+                    .unwrap_or_else(|_| Err(std::io::Error::other("copy task cancelled")));
+                match copied {
+                    Ok(_) => {
+                        if let Some(id) = msg_id.as_deref() {
+                            if let Err(error) = s_copy
+                                .saved_attachments
+                                .borrow_mut()
+                                .record(id, &dest_copy)
+                            {
+                                tracing::warn!(%error, "failed to persist saved attachment destination");
+                            }
+                            if let Some(buttons) =
+                                s_copy.saved_attachment_buttons.borrow_mut().get_mut(id)
+                            {
+                                buttons.retain(|button| {
+                                    if let Some(button) = button.upgrade() {
+                                        button.set_visible(true);
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                });
+                            }
+                        }
+                        toast(
+                            &s_copy,
+                            &crate::i18n::tf(
+                                "media_saved",
+                                &[("path", &dest_copy.display().to_string())],
+                            ),
+                        );
+                        s_copy
+                            .status
+                            .set_text(&crate::i18n::t("media_saved_status"));
+                    }
+                    Err(e) => {
+                        toast(
+                            &s_copy,
+                            &crate::i18n::tf(
+                                "media_download_failed_err",
+                                &[("error", &e.to_string())],
+                            ),
+                        );
+                    }
+                }
+            });
         },
     );
 }
@@ -1223,8 +1277,11 @@ pub(super) fn append_image_viewer(
     let fit_to_area = {
         let zoom = zoom.clone();
         let offset = offset.clone();
-        let area = area.clone();
+        let area_weak = area.downgrade();
         Rc::new(move || {
+            let Some(area) = area_weak.upgrade() else {
+                return;
+            };
             let aw = area.width().max(1) as f64;
             let ah = area.height().max(1) as f64;
             let (z, origin) = fit_image(aw as i32, ah as i32, nat_w, nat_h);
@@ -1237,10 +1294,13 @@ pub(super) fn append_image_viewer(
     let zoom_at = {
         let zoom = zoom.clone();
         let offset = offset.clone();
-        let area = area.clone();
+        let area_weak = area.downgrade();
         let fast_paint = fast_paint.clone();
         let fit_mode = fit_mode.clone();
         Rc::new(move |factor: f64, pivot_x: f64, pivot_y: f64, fast: bool| {
+            let Some(area) = area_weak.upgrade() else {
+                return;
+            };
             *fit_mode.borrow_mut() = false;
             let old = (*zoom.borrow()).max(0.01);
             let new_z = (old * factor).clamp(0.05, 16.0);
@@ -1412,13 +1472,18 @@ pub(super) fn append_image_viewer(
     let scroll_ctl = gtk::EventControllerScroll::new(
         gtk::EventControllerScrollFlags::VERTICAL | gtk::EventControllerScrollFlags::DISCRETE,
     );
+    let zoom_timer: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
     {
         let zoom_at = zoom_at.clone();
         let offset = offset.clone();
-        let area = area.clone();
+        let area_weak = area.downgrade();
         let fast_paint = fast_paint.clone();
         let fit_mode = fit_mode.clone();
+        let zoom_timer = zoom_timer.clone();
         scroll_ctl.connect_scroll(move |ctl, dx, dy| {
+            let Some(area) = area_weak.upgrade() else {
+                return glib::Propagation::Proceed;
+            };
             *fit_mode.borrow_mut() = false;
             let state = ctl.current_event_state();
             if state.contains(gtk::gdk::ModifierType::CONTROL_MASK) {
@@ -1432,12 +1497,23 @@ pub(super) fn append_image_viewer(
                     return glib::Propagation::Stop;
                 };
                 zoom_at(factor, px, py, true);
+                if let Some(prev) = zoom_timer.borrow_mut().take() {
+                    prev.remove();
+                }
                 let fast_paint = fast_paint.clone();
-                let area = area.clone();
-                glib::timeout_add_local_once(std::time::Duration::from_millis(120), move || {
-                    *fast_paint.borrow_mut() = false;
-                    area.queue_draw();
-                });
+                let area_weak = area.downgrade();
+                let timer_slot = zoom_timer.clone();
+                let source = glib::timeout_add_local_once(
+                    std::time::Duration::from_millis(120),
+                    move || {
+                        *timer_slot.borrow_mut() = None;
+                        *fast_paint.borrow_mut() = false;
+                        if let Some(area) = area_weak.upgrade() {
+                            area.queue_draw();
+                        }
+                    },
+                );
+                *zoom_timer.borrow_mut() = Some(source);
                 return glib::Propagation::Stop;
             }
             // Pan with wheel.
@@ -1461,10 +1537,13 @@ pub(super) fn append_image_viewer(
         let brush_color = brush_color.clone();
         let brush_width = brush_width.clone();
         let zoom = zoom.clone();
-        let area = area.clone();
+        let area_weak = area.downgrade();
         let fast_paint = fast_paint.clone();
         let fit_mode = fit_mode.clone();
         drag.connect_drag_begin(move |gesture, x, y| {
+            let Some(area) = area_weak.upgrade() else {
+                return;
+            };
             let selected = *tool.borrow();
             let origin = *offset.borrow();
             if selected == ViewerTool::Pan {
@@ -1488,6 +1567,7 @@ pub(super) fn append_image_viewer(
                     },
                 });
                 *active_drag.borrow_mut() = Some(ViewerDrag::Draw { start, zoom: z });
+                *fast_paint.borrow_mut() = true;
             }
             area.queue_draw();
             gesture.set_state(gtk::EventSequenceState::Claimed);
@@ -1497,8 +1577,11 @@ pub(super) fn append_image_viewer(
         let active_drag = active_drag.clone();
         let active_stroke = active_stroke.clone();
         let offset = offset.clone();
-        let area = area.clone();
+        let area_weak = area.downgrade();
         Rc::new(move |dx: f64, dy: f64| {
+            let Some(area) = area_weak.upgrade() else {
+                return;
+            };
             match *active_drag.borrow() {
                 Some(ViewerDrag::Pan { origin }) => {
                     *offset.borrow_mut() = (origin.0 + dx, origin.1 + dy)
@@ -1521,7 +1604,7 @@ pub(super) fn append_image_viewer(
         let active_drag = active_drag.clone();
         let active_stroke = active_stroke.clone();
         let strokes = strokes.clone();
-        let area = area.clone();
+        let area_weak = area.downgrade();
         let tool = tool.clone();
         let refresh = refresh_edit_btns.clone();
         let fast_paint = fast_paint.clone();
@@ -1535,30 +1618,34 @@ pub(super) fn append_image_viewer(
                 refresh();
             }
             *fast_paint.borrow_mut() = false;
-            area.set_cursor_from_name(Some(if *tool.borrow() == ViewerTool::Pan {
-                "grab"
-            } else {
-                "crosshair"
-            }));
-            area.queue_draw();
+            if let Some(area) = area_weak.upgrade() {
+                area.set_cursor_from_name(Some(if *tool.borrow() == ViewerTool::Pan {
+                    "grab"
+                } else {
+                    "crosshair"
+                }));
+                area.queue_draw();
+            }
         });
     }
     {
         let active_drag = active_drag.clone();
         let active_stroke = active_stroke.clone();
-        let area = area.clone();
+        let area_weak = area.downgrade();
         let tool = tool.clone();
         let fast_paint = fast_paint.clone();
         drag.connect_cancel(move |_, _| {
             active_drag.borrow_mut().take();
             active_stroke.borrow_mut().take();
             *fast_paint.borrow_mut() = false;
-            area.set_cursor_from_name(Some(if *tool.borrow() == ViewerTool::Pan {
-                "grab"
-            } else {
-                "crosshair"
-            }));
-            area.queue_draw();
+            if let Some(area) = area_weak.upgrade() {
+                area.set_cursor_from_name(Some(if *tool.borrow() == ViewerTool::Pan {
+                    "grab"
+                } else {
+                    "crosshair"
+                }));
+                area.queue_draw();
+            }
         });
     }
     area.add_controller(drag);
@@ -1690,10 +1777,25 @@ fn image_clipboard_texture(
     if strokes.is_empty() {
         return Ok(gdk::Texture::for_pixbuf(pixbuf));
     }
-    let surface = render_annotated_image(pixbuf, strokes)?;
-    let mut png = Vec::new();
-    surface.write_to_png(&mut png)?;
-    Ok(gdk::Texture::from_bytes(&glib::Bytes::from_owned(png))?)
+    let mut surface = render_annotated_image(pixbuf, strokes)?;
+    let width = surface.width();
+    let height = surface.height();
+    let stride = surface.stride() as usize;
+    let owned = {
+        let data = surface
+            .data()
+            .map_err(|e| anyhow::anyhow!("cairo data: {e}"))?;
+        data.to_vec()
+    };
+    let bytes = glib::Bytes::from_owned(owned);
+    let tex = gdk::MemoryTexture::new(
+        width,
+        height,
+        gdk::MemoryFormat::B8g8r8a8Premultiplied,
+        &bytes,
+        stride,
+    );
+    Ok(tex.upcast())
 }
 
 pub(super) fn export_annotated_image(
@@ -1879,14 +1981,15 @@ pub(super) fn append_text_viewer(body: &gtk::Box, path: &str) {
     const LIMIT: u64 = 1_500_000;
     let meta = std::fs::metadata(path).ok();
     let truncated = meta.map(|m| m.len() > LIMIT).unwrap_or(false);
-    match std::fs::read(path) {
+    let read_result = std::fs::File::open(path).and_then(|file| {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        file.take(LIMIT).read_to_end(&mut bytes)?;
+        Ok(bytes)
+    });
+    match read_result {
         Ok(bytes) => {
-            let slice = if bytes.len() as u64 > LIMIT {
-                &bytes[..LIMIT as usize]
-            } else {
-                &bytes[..]
-            };
-            let text = String::from_utf8_lossy(slice);
+            let text = String::from_utf8_lossy(&bytes);
             if truncated {
                 buf.set_text(&format!(
                     "{}\n\n{}",
@@ -2261,17 +2364,78 @@ pub(super) fn wire_media_open_click_widget(
     widget.set_cursor_from_name(Some("pointer"));
 }
 
-pub(super) fn raw_frame_to_pixbuf(frame: &crate::sticker_anim::RawFrame) -> Option<Pixbuf> {
-    let bytes = glib::Bytes::from_owned(frame.rgba.clone());
-    Some(Pixbuf::from_bytes(
-        &bytes,
-        gdk_pixbuf::Colorspace::Rgb,
-        true,
-        8,
+const STATIC_TEXTURE_CACHE_CAP: usize = 256;
+
+struct StaticTextureCache {
+    order: VecDeque<(String, i32)>,
+    map: HashMap<(String, i32), (u64, gdk::Texture)>,
+}
+
+impl StaticTextureCache {
+    fn new() -> Self {
+        Self {
+            order: VecDeque::new(),
+            map: HashMap::new(),
+        }
+    }
+
+    fn get(&mut self, path: &str, max_px: i32, mtime: u64) -> Option<gdk::Texture> {
+        let key = (path.to_string(), max_px);
+        let (cached_mtime, tex) = self.map.get(&key)?;
+        if *cached_mtime != mtime {
+            self.map.remove(&key);
+            return None;
+        }
+        Some(tex.clone())
+    }
+
+    fn insert(&mut self, path: String, max_px: i32, mtime: u64, tex: gdk::Texture) {
+        let key = (path, max_px);
+        if !self.map.contains_key(&key) {
+            self.order.push_back(key.clone());
+        }
+        self.map.insert(key, (mtime, tex));
+        while self.map.len() > STATIC_TEXTURE_CACHE_CAP {
+            if let Some(oldest) = self.order.pop_front() {
+                self.map.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+thread_local! {
+    static STATIC_TEXTURES: RefCell<StaticTextureCache> = RefCell::new(StaticTextureCache::new());
+}
+
+fn file_mtime_nanos(path: &str) -> u64 {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0)
+}
+
+fn raw_frame_to_texture(frame: crate::sticker_anim::RawFrame) -> Option<gdk::Texture> {
+    if frame.width <= 0 || frame.height <= 0 {
+        return None;
+    }
+    let stride = (frame.width as usize).checked_mul(4)?;
+    let expected = stride.checked_mul(frame.height as usize)?;
+    if frame.rgba.len() < expected {
+        return None;
+    }
+    let bytes = glib::Bytes::from_owned(frame.rgba);
+    let tex = gdk::MemoryTexture::new(
         frame.width,
         frame.height,
-        frame.width * 4,
-    ))
+        gdk::MemoryFormat::R8g8b8a8,
+        &bytes,
+        stride,
+    );
+    Some(tex.upcast())
 }
 
 pub(super) fn apply_frames_to_picture(
@@ -2279,49 +2443,58 @@ pub(super) fn apply_frames_to_picture(
     frames: crate::sticker_anim::AnimFrames,
     animate: bool,
 ) {
-    let Some(first) = frames.frames.first().and_then(raw_frame_to_pixbuf) else {
-        return;
-    };
-    picture.set_paintable(Some(&gdk::Texture::for_pixbuf(&first)));
-    if !animate || frames.frames.len() <= 1 {
-        return;
-    }
-
     let max_plays = frames.plays;
-    let pixbufs: Vec<(Pixbuf, u32)> = frames
+    let textures: Vec<(gdk::Texture, u32)> = frames
         .frames
-        .iter()
+        .into_iter()
         .filter_map(|f| {
-            let pb = raw_frame_to_pixbuf(f)?;
-            Some((pb, f.delay_ms))
+            let delay = f.delay_ms;
+            let tex = raw_frame_to_texture(f)?;
+            Some((tex, delay))
         })
         .collect();
-    if pixbufs.len() <= 1 {
+    let Some((first_tex, _)) = textures.first() else {
+        return;
+    };
+    picture.set_paintable(Some(first_tex));
+    if !animate || textures.len() <= 1 {
         return;
     }
 
-    let frames = std::rc::Rc::new(pixbufs);
+    let frames = std::rc::Rc::new(textures);
     let idx = std::rc::Rc::new(std::cell::Cell::new(0usize));
     let completed_plays = std::rc::Rc::new(std::cell::Cell::new(0u32));
-    let picture = picture.clone();
+    let running = std::rc::Rc::new(std::cell::Cell::new(false));
 
     fn schedule(
         picture: gtk::Picture,
-        frames: std::rc::Rc<Vec<(Pixbuf, u32)>>,
+        frames: std::rc::Rc<Vec<(gdk::Texture, u32)>>,
         idx: std::rc::Rc<std::cell::Cell<usize>>,
         completed_plays: std::rc::Rc<std::cell::Cell<u32>>,
+        running: std::rc::Rc<std::cell::Cell<bool>>,
         max_plays: u32,
     ) {
+        if running.get() {
+            return;
+        }
+        if max_plays > 0 && completed_plays.get() >= max_plays {
+            return;
+        }
+        if !picture.is_mapped() {
+            return;
+        }
+        running.set(true);
         let delay = frames
             .get(idx.get())
             .map(|(_, d)| (*d as u64).max(20))
             .unwrap_or(50);
         let picture_weak = picture.downgrade();
         glib::timeout_add_local_once(std::time::Duration::from_millis(delay), move || {
+            running.set(false);
             let Some(picture) = picture_weak.upgrade() else {
                 return;
             };
-            if picture.parent().is_none() {
+            if picture.parent().is_none() || !picture.is_mapped() {
                 return;
             }
             let next = (idx.get() + 1) % frames.len();
@@ -2333,14 +2506,38 @@ pub(super) fn apply_frames_to_picture(
                 }
             }
             idx.set(next);
-            if let Some((pb, _)) = frames.get(next) {
-                picture.set_paintable(Some(&gdk::Texture::for_pixbuf(pb)));
+            if let Some((tex, _)) = frames.get(next) {
+                picture.set_paintable(Some(tex));
             }
-            schedule(picture, frames, idx, completed_plays, max_plays);
+            schedule(picture, frames, idx, completed_plays, running, max_plays);
         });
     }
 
-    schedule(picture, frames, idx, completed_plays, max_plays);
+    {
+        let frames = frames.clone();
+        let idx = idx.clone();
+        let completed_plays = completed_plays.clone();
+        let running = running.clone();
+        picture.connect_map(move |pic| {
+            schedule(
+                pic.clone(),
+                frames.clone(),
+                idx.clone(),
+                completed_plays.clone(),
+                running.clone(),
+                max_plays,
+            );
+        });
+    }
+
+    schedule(
+        picture.clone(),
+        frames,
+        idx,
+        completed_plays,
+        running,
+        max_plays,
+    );
 }
 
 pub(super) fn attach_texture_async(picture: gtk::Picture, path: String, max_px: i32) {
@@ -2353,14 +2550,44 @@ pub(super) fn attach_texture_async_anim(
     max_px: i32,
     animate: bool,
 ) {
+    if !animate {
+        let mtime = file_mtime_nanos(&path);
+        if mtime > 0
+            && let Some(tex) = STATIC_TEXTURES.with(|c| c.borrow_mut().get(&path, max_px, mtime))
+        {
+            picture.set_paintable(Some(&tex));
+            return;
+        }
+    }
     let (tx, rx) = async_channel::bounded::<Option<crate::sticker_anim::AnimFrames>>(1);
-    std::thread::spawn(move || {
-        let _ = tx.send_blocking(crate::sticker_anim::load_scaled(&path, max_px, animate));
-    });
+    crate::sticker_anim::spawn_decode(path.clone(), max_px, animate, false, tx);
+    let picture_weak = picture.downgrade();
     glib::spawn_future_local(async move {
-        match rx.recv().await {
-            Ok(Some(frames)) => apply_frames_to_picture(&picture, frames, animate),
-            _ => {
+        let loaded = rx.recv().await.ok().flatten();
+        let Some(picture) = picture_weak.upgrade() else {
+            return;
+        };
+        match loaded {
+            Some(frames) => {
+                if !animate && frames.frames.len() == 1 {
+                    if let Some(tex) = frames
+                        .frames
+                        .into_iter()
+                        .next()
+                        .and_then(raw_frame_to_texture)
+                    {
+                        let mtime = file_mtime_nanos(&path);
+                        if mtime > 0 {
+                            STATIC_TEXTURES
+                                .with(|c| c.borrow_mut().insert(path, max_px, mtime, tex.clone()));
+                        }
+                        picture.set_paintable(Some(&tex));
+                    }
+                } else {
+                    apply_frames_to_picture(&picture, frames, animate);
+                }
+            }
+            None => {
                 if let Some(parent) = picture.parent()
                     && let Some(box_) = parent.downcast_ref::<gtk::Box>()
                 {
@@ -2377,122 +2604,134 @@ pub(super) fn attach_texture_async_anim(
     });
 }
 
+const MAX_MEDIA_IN_FLIGHT: u8 = 3;
+
 pub(super) fn pump_media_queue(state: &AppState) {
-    if *state.media_pumping.borrow() {
-        return;
-    }
-    let next = state.media_queue.borrow_mut().pop_front();
-    let Some((message_id, image_path)) = next else {
-        return;
-    };
-    if !std::path::Path::new(&image_path).exists() {
-        mark_media_failed(state, &message_id);
-        let state = state.clone();
-        glib::idle_add_local_once(move || pump_media_queue(&state));
-        return;
-    }
+    while *state.media_in_flight.borrow() < MAX_MEDIA_IN_FLIGHT {
+        let next = state.media_queue.borrow_mut().pop_front();
+        let Some((message_id, image_path)) = next else {
+            break;
+        };
+        if !std::path::Path::new(&image_path).exists() {
+            mark_media_failed(state, &message_id);
+            continue;
+        }
 
-    let Some(bubble) = state.media_slots.borrow().get(&message_id).cloned() else {
-        // Bubble not mounted yet (list rebuild / idle chunk). Keep the path so
-        // append_message can attach it when the row appears; do not spin the queue.
-        state
-            .media_ready_paths
-            .borrow_mut()
-            .insert(message_id, image_path);
-        let state = state.clone();
-        glib::idle_add_local_once(move || pump_media_queue(&state));
-        return;
-    };
-
-    *state.media_pumping.borrow_mut() = true;
-    let is_sticker = bubble
-        .css_classes()
-        .iter()
-        .any(|c| c == "line-bubble-sticker");
-
-    // Keep the "Loading…" label until decode succeeds.
-    let max_px = if is_sticker { 128 } else { 320 };
-    let animate = is_sticker && state.config.borrow().animations;
-    let state2 = state.clone();
-    let bubble2 = bubble.clone();
-    let message_id2 = message_id.clone();
-
-    let (tx, rx) = async_channel::bounded::<Option<crate::sticker_anim::AnimFrames>>(1);
-    let image_path2 = image_path.clone();
-    std::thread::spawn(move || {
-        let loaded =
-            crate::sticker_anim::load_scaled(&image_path2, max_px, animate).or_else(|| {
-                // Brief retry — avoids rare races right after atomic rename.
-                std::thread::sleep(std::time::Duration::from_millis(30));
-                crate::sticker_anim::load_scaled(&image_path2, max_px, animate)
-            });
-        let _ = tx.send_blocking(loaded);
-    });
-    glib::spawn_future_local(async move {
-        let frames = rx.recv().await.ok().flatten();
-        if let Some(frames) = frames {
-            let mut child = bubble2.first_child();
-            while let Some(w) = child {
-                let next_w = w.next_sibling();
-                if w.css_classes().iter().any(|c| {
-                    c == "line-media-placeholder"
-                        || c == "line-media-failed"
-                        || c == "line-bubble-image"
-                        || c == "line-video-wrap"
-                        || c == "line-video-placeholder"
-                }) || w.downcast_ref::<gtk::Picture>().is_some()
-                    || w.downcast_ref::<gtk::Overlay>().is_some()
-                {
-                    bubble2.remove(&w);
-                }
-                child = next_w;
+        let Some(bubble) = state.media_slots.borrow().get(&message_id).cloned() else {
+            // Bubble not mounted yet (list rebuild / idle chunk). Keep the path so
+            // append_message can attach it when the row appears; do not spin the queue.
+            let mut ready = state.media_ready_paths.borrow_mut();
+            if ready.len() >= 512 {
+                ready.clear();
             }
-            let pic = make_media_picture_placeholder(is_sticker);
-            apply_frames_to_picture(&pic, frames, animate);
-            let msg = state2.media_msgs.borrow().get(&message_id2).cloned();
-            let is_video = msg
-                .as_ref()
-                .map(|m| m.content_type.eq_ignore_ascii_case("video"))
-                .unwrap_or(false);
-            let is_image = msg
-                .as_ref()
-                .map(|m| m.content_type.eq_ignore_ascii_case("image"))
-                .unwrap_or(false);
-            if !is_sticker && is_video {
-                if let Some(msg) = msg.as_ref() {
-                    let overlay = wrap_video_thumb(&state2, &pic, msg);
-                    bubble2.append(&overlay);
+            ready.insert(message_id, image_path);
+            continue;
+        };
+
+        {
+            let mut in_flight = state.media_in_flight.borrow_mut();
+            *in_flight = in_flight.saturating_add(1);
+            *state.media_pumping.borrow_mut() = true;
+        }
+        let is_sticker = bubble
+            .css_classes()
+            .iter()
+            .any(|c| c == "line-bubble-sticker");
+
+        // Keep the "Loading…" label until decode succeeds.
+        let max_px = if is_sticker { 128 } else { 320 };
+        let animate = is_sticker && state.config.borrow().animations;
+        let state2 = state.clone();
+        let bubble2 = bubble.clone();
+        let message_id2 = message_id.clone();
+
+        let (tx, rx) = async_channel::bounded::<Option<crate::sticker_anim::AnimFrames>>(1);
+        crate::sticker_anim::spawn_decode(image_path, max_px, animate, true, tx);
+        glib::spawn_future_local(async move {
+            let frames = rx.recv().await.ok().flatten();
+            if let Some(frames) = frames {
+                let mut child = bubble2.first_child();
+                while let Some(w) = child {
+                    let next_w = w.next_sibling();
+                    if w.css_classes().iter().any(|c| {
+                        c == "line-media-placeholder"
+                            || c == "line-media-failed"
+                            || c == "line-bubble-image"
+                            || c == "line-video-wrap"
+                            || c == "line-video-placeholder"
+                    }) || w.downcast_ref::<gtk::Picture>().is_some()
+                        || w.downcast_ref::<gtk::Overlay>().is_some()
+                    {
+                        bubble2.remove(&w);
+                    }
+                    child = next_w;
+                }
+                let pic = make_media_picture_placeholder(is_sticker);
+                apply_frames_to_picture(&pic, frames, animate);
+                let msg = state2.media_msgs.borrow().get(&message_id2).cloned();
+                let is_video = msg
+                    .as_ref()
+                    .map(|m| m.content_type.eq_ignore_ascii_case("video"))
+                    .unwrap_or(false);
+                let is_image = msg
+                    .as_ref()
+                    .map(|m| m.content_type.eq_ignore_ascii_case("image"))
+                    .unwrap_or(false);
+                if !is_sticker && is_video {
+                    if let Some(msg) = msg.as_ref() {
+                        let overlay = wrap_video_thumb(&state2, &pic, msg);
+                        bubble2.append(&overlay);
+                    } else {
+                        append_media_visual(&bubble2, &pic);
+                    }
                 } else {
                     append_media_visual(&bubble2, &pic);
+                    if !is_sticker
+                        && is_image
+                        && let Some(msg) = msg.as_ref()
+                    {
+                        wire_media_open_click(&state2, &pic, msg, "image");
+                        pic.set_tooltip_text(Some(&crate::i18n::t("media_open_image")));
+                    }
+                }
+                if *state2.stick_bottom.borrow() {
+                    scroll_messages_to_end(&state2);
                 }
             } else {
-                append_media_visual(&bubble2, &pic);
-                if !is_sticker
-                    && is_image
-                    && let Some(msg) = msg.as_ref()
-                {
-                    wire_media_open_click(&state2, &pic, msg, "image");
-                    pic.set_tooltip_text(Some(&crate::i18n::t("media_open_image")));
-                }
+                mark_media_failed(&state2, &message_id2);
             }
-            if *state2.stick_bottom.borrow() {
-                scroll_messages_to_end(&state2);
+            {
+                let mut in_flight = state2.media_in_flight.borrow_mut();
+                *in_flight = in_flight.saturating_sub(1);
+                *state2.media_pumping.borrow_mut() = *in_flight > 0;
             }
-        } else {
-            mark_media_failed(&state2, &message_id2);
-        }
-        *state2.media_pumping.borrow_mut() = false;
-        let state3 = state2.clone();
-        glib::timeout_add_local_once(std::time::Duration::from_millis(12), move || {
-            pump_media_queue(&state3);
+            if !state2.media_queue.borrow().is_empty() {
+                let state3 = state2.clone();
+                glib::idle_add_local_once(move || {
+                    pump_media_queue(&state3);
+                });
+            }
         });
-    });
+    }
 }
 
 #[cfg(test)]
 mod image_viewport_tests {
     use super::render_image_viewport;
     use gdk_pixbuf::{Colorspace, InterpType, Pixbuf};
+
+    #[test]
+    fn image_looks_low_res_reads_header_dimensions() {
+        let dir = std::env::temp_dir().join(format!("line-gtk-lowres-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let small = dir.join("small.png");
+        let large = dir.join("large.png");
+        buffer(200, 200).savev(&small, "png", &[]).unwrap();
+        buffer(600, 400).savev(&large, "png", &[]).unwrap();
+        assert!(super::image_looks_low_res(&small.to_string_lossy()));
+        assert!(!super::image_looks_low_res(&large.to_string_lossy()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn buffer(width: i32, height: i32) -> Pixbuf {
         Pixbuf::new(Colorspace::Rgb, true, 8, width, height).unwrap()

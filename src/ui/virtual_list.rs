@@ -106,6 +106,14 @@ impl VirtualMessageList {
         self.store.splice(0, 0, &rows);
     }
 
+    pub fn append_with(&self, append: impl FnOnce()) {
+        *self.staging.borrow_mut() = Some(Vec::new());
+        append();
+        let rows = self.staging.borrow_mut().take().unwrap_or_default();
+        let pos = self.store.n_items();
+        self.store.splice(pos, 0, &rows);
+    }
+
     pub fn rows(&self) -> Vec<gtk::Widget> {
         (0..self.store.n_items())
             .filter_map(|i| self.item_at(i))
@@ -113,9 +121,18 @@ impl VirtualMessageList {
     }
 
     pub fn reveal(&self, row: &gtk::Widget) {
-        if let Some(index) = self.rows().iter().position(|w| w == row) {
-            self.view
-                .scroll_to(index as u32, gtk::ListScrollFlags::NONE, None);
+        for index in 0..self.store.n_items() {
+            let Some(item) = self
+                .store
+                .item(index)
+                .and_downcast::<gtk::glib::BoxedAnyObject>()
+            else {
+                continue;
+            };
+            if *item.borrow::<gtk::Widget>() == *row {
+                self.view.scroll_to(index, gtk::ListScrollFlags::NONE, None);
+                return;
+            }
         }
     }
 

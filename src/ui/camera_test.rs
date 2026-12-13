@@ -40,9 +40,7 @@ pub fn parse_v4l2_list_devices(output: &str) -> Vec<(String, String)> {
                 .unwrap_or(label);
             current_card = Some(clean.to_string());
         } else if trimmed.starts_with("/dev/video") {
-            let card = current_card
-                .clone()
-                .unwrap_or_else(|| trimmed.to_string());
+            let card = current_card.clone().unwrap_or_else(|| trimmed.to_string());
             out.push((trimmed.to_string(), card));
         }
     }
@@ -232,7 +230,7 @@ impl CameraPreviewHandle {
         height: i32,
         on_status: impl Fn(Option<f64>, Option<String>, bool) + 'static,
     ) -> Rc<Self> {
-        let (tx, rx) = async_channel::unbounded::<PreviewMsg>();
+        let (tx, rx) = async_channel::bounded::<PreviewMsg>(2);
         let handle = Rc::new(Self {
             generation: Cell::new(0),
             running: Cell::new(false),
@@ -321,15 +319,19 @@ impl CameraPreviewHandle {
                 if stop_flag.load(Ordering::SeqCst) {
                     break;
                 }
-                let mut child =
-                    match spawn_camera_preview_ffmpeg(&device, width, height, mirror, explicit_size)
-                    {
-                        Ok(c) => c,
-                        Err(e) => {
-                            last_err = Some(e.to_string());
-                            break;
-                        }
-                    };
+                let mut child = match spawn_camera_preview_ffmpeg(
+                    &device,
+                    width,
+                    height,
+                    mirror,
+                    explicit_size,
+                ) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        last_err = Some(e.to_string());
+                        break;
+                    }
+                };
                 let Some(mut stdout) = child.stdout.take() else {
                     let _ = child.kill();
                     let _ = child.wait();
@@ -375,19 +377,18 @@ impl CameraPreviewHandle {
                         frames_in_window = 0;
                         window_start = Instant::now();
                     }
-                    if tx
-                        .send_blocking(PreviewMsg::Frame {
-                            generation,
-                            rgb: buf.clone(),
-                            fps: if current_fps > 0.0 {
-                                current_fps
-                            } else {
-                                PREVIEW_FPS as f64
-                            },
-                        })
-                        .is_err()
-                    {
-                        break;
+                    let frame_msg = PreviewMsg::Frame {
+                        generation,
+                        rgb: buf.clone(),
+                        fps: if current_fps > 0.0 {
+                            current_fps
+                        } else {
+                            PREVIEW_FPS as f64
+                        },
+                    };
+                    match tx.try_send(frame_msg) {
+                        Ok(()) | Err(async_channel::TrySendError::Full(_)) => {}
+                        Err(async_channel::TrySendError::Closed(_)) => break,
                     }
                 }
 
@@ -430,6 +431,11 @@ impl CameraPreviewHandle {
         }
         kill_child_slot(&self.child);
     }
+
+    pub fn close(&self) {
+        self.stop();
+        self.tx.close();
+    }
 }
 
 impl Drop for CameraPreviewHandle {
@@ -468,14 +474,45 @@ impl CameraTestController {
         self.refresh_idle_status();
     }
 
-    fn refresh_idle_status(&self) {
+    pub fn stop_for_close(&self) {
+        self.preview.close();
+    }
+
+    pub fn refresh_idle_status_with(&self, cameras: &[(String, String)]) {
         let configured = self.config.borrow().video_input.clone();
-        if let Some(dev) = resolve_camera_device(&configured) {
+        let resolved = if !configured.is_empty() && std::path::Path::new(&configured).exists() {
+            Some(configured)
+        } else {
+            cameras
+                .iter()
+                .find(|(p, _)| !p.is_empty())
+                .map(|(p, _)| p.clone())
+        };
+        if let Some(dev) = resolved {
             self.status_label
                 .set_text(&i18n::tf("camera_test_ready", &[("device", &dev)]));
         } else {
             self.status_label.set_text(&i18n::t("camera_not_found"));
         }
+    }
+
+    fn refresh_idle_status(&self) {
+        let configured = self.config.borrow().video_input.clone();
+        let status_weak = self.status_label.downgrade();
+        glib::spawn_future_local(async move {
+            let resolved = gtk::gio::spawn_blocking(move || resolve_camera_device(&configured))
+                .await
+                .ok()
+                .flatten();
+            let Some(label) = status_weak.upgrade() else {
+                return;
+            };
+            if let Some(dev) = resolved {
+                label.set_text(&i18n::tf("camera_test_ready", &[("device", &dev)]));
+            } else {
+                label.set_text(&i18n::t("camera_not_found"));
+            }
+        });
     }
 }
 
@@ -611,11 +648,13 @@ pub fn attach_camera_test_ui(
         status_label: status_label.clone(),
         placeholder_box,
     });
-    ctrl.refresh_idle_status();
 
     {
-        let ctrl = ctrl.clone();
+        let ctrl = Rc::downgrade(&ctrl);
         toggle_btn.connect_clicked(move |btn| {
+            let Some(ctrl) = ctrl.upgrade() else {
+                return;
+            };
             if ctrl.preview.is_running() {
                 ctrl.stop();
             } else {
@@ -626,27 +665,30 @@ pub fn attach_camera_test_ui(
                 btn.set_label(&i18n::t("camera_test_stop"));
                 btn.remove_css_class("suggested-action");
                 btn.add_css_class("destructive-action");
-                ctrl.status_label
-                    .set_text(&i18n::t("camera_test_starting"));
+                ctrl.status_label.set_text(&i18n::t("camera_test_starting"));
                 ctrl.preview.start(&dev, mirror);
             }
         });
     }
 
     {
-        let ctrl = ctrl.clone();
+        let ctrl = Rc::downgrade(&ctrl);
         let cfg = config;
         mirror_row.connect_active_notify(move |row| {
             cfg.borrow_mut().call_video_mirror = row.is_active();
-            cfg.borrow().save(&data_dir);
-            ctrl.on_device_changed();
+            cfg.borrow().save_async(&data_dir);
+            if let Some(ctrl) = ctrl.upgrade() {
+                ctrl.on_device_changed();
+            }
         });
     }
 
     {
-        let ctrl = ctrl.clone();
+        let ctrl = Rc::downgrade(&ctrl);
         win.connect_close_request(move |_| {
-            ctrl.stop();
+            if let Some(ctrl) = ctrl.upgrade() {
+                ctrl.stop_for_close();
+            }
             glib::Propagation::Proceed
         });
     }

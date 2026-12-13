@@ -408,12 +408,22 @@ pub fn open_settings(parent: &impl IsA<gtk::Window>, deps: SettingsDeps) {
     {
         let cfg = deps.config.clone();
         let data_dir = deps.data_dir.clone();
+        let font_timer: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
         scale.connect_value_changed(move |s| {
             let v = (s.value() / 100.0).clamp(0.60, 1.40);
             cfg.borrow_mut().font_scale = v;
             let family = cfg.borrow().font_family.clone();
-            cfg.borrow().save(&data_dir);
-            apply_font(&family, v);
+            cfg.borrow().save_async(&data_dir);
+            if let Some(prev) = font_timer.borrow_mut().take() {
+                prev.remove();
+            }
+            let t2 = font_timer.clone();
+            let id =
+                glib::timeout_add_local_once(std::time::Duration::from_millis(80), move || {
+                    *t2.borrow_mut() = None;
+                    apply_font(&family, v);
+                });
+            *font_timer.borrow_mut() = Some(id);
         });
     }
     scale_row.add_suffix(&scale);
@@ -474,7 +484,7 @@ pub fn open_settings(parent: &impl IsA<gtk::Window>, deps: SettingsDeps) {
         let data_dir = deps.data_dir.clone();
         sound_vol.connect_value_changed(move |scale| {
             cfg.borrow_mut().notification_sound_volume = scale.value();
-            cfg.borrow().save(&data_dir);
+            cfg.borrow().save_async(&data_dir);
         });
     }
     sound_vol_row.add_suffix(&sound_vol);
@@ -511,38 +521,26 @@ pub fn open_settings(parent: &impl IsA<gtk::Window>, deps: SettingsDeps) {
         .description(i18n::t("settings_audio_desc"))
         .build();
 
-    let inputs = crate::ui::pulse_sources();
-    let input_labels: Vec<&str> = inputs.iter().map(|(_, l)| l.as_str()).collect();
+    let inputs: Rc<RefCell<Vec<(String, String)>>> = Rc::new(RefCell::new(vec![(
+        "default".into(),
+        i18n::t("audio_default"),
+    )]));
     let input_row = libadwaita::ComboRow::builder()
         .title(i18n::t("audio_input"))
         .subtitle(i18n::t("audio_input_subtitle"))
         .build();
-    input_row.set_model(Some(&gtk::StringList::new(&input_labels)));
-    {
-        let cur = deps.config.borrow().audio_input.clone();
-        let idx = inputs
-            .iter()
-            .position(|(n, _)| n == &cur || (cur.is_empty() && n == "default"))
-            .unwrap_or(0);
-        input_row.set_selected(idx as u32);
-    }
+    input_row.set_model(Some(&gtk::StringList::new(&[&i18n::t("audio_default")])));
     audio_grp.add(&input_row);
 
-    let outputs = crate::ui::pulse_sinks();
-    let output_labels: Vec<&str> = outputs.iter().map(|(_, l)| l.as_str()).collect();
+    let outputs: Rc<RefCell<Vec<(String, String)>>> = Rc::new(RefCell::new(vec![(
+        "default".into(),
+        i18n::t("audio_default"),
+    )]));
     let output_row = libadwaita::ComboRow::builder()
         .title(i18n::t("audio_output"))
         .subtitle(i18n::t("audio_output_subtitle"))
         .build();
-    output_row.set_model(Some(&gtk::StringList::new(&output_labels)));
-    {
-        let cur = deps.config.borrow().audio_output.clone();
-        let idx = outputs
-            .iter()
-            .position(|(n, _)| n == &cur || (cur.is_empty() && n == "default"))
-            .unwrap_or(0);
-        output_row.set_selected(idx as u32);
-    }
+    output_row.set_model(Some(&gtk::StringList::new(&[&i18n::t("audio_default")])));
     audio_grp.add(&output_row);
 
     let mic_test = Rc::new(super::mic_test::attach_mic_test_ui(
@@ -550,20 +548,25 @@ pub fn open_settings(parent: &impl IsA<gtk::Window>, deps: SettingsDeps) {
         &win,
         deps.config.clone(),
     ));
+    let populating_devices = Rc::new(std::cell::Cell::new(false));
     {
         let cfg = deps.config.clone();
         let data_dir = deps.data_dir.clone();
         let inputs = inputs.clone();
         let mic_test = mic_test.clone();
+        let populating = populating_devices.clone();
         input_row.connect_selected_notify(move |row| {
+            if populating.get() {
+                return;
+            }
             let i = row.selected() as usize;
-            if let Some((name, _)) = inputs.get(i) {
+            if let Some((name, _)) = inputs.borrow().get(i) {
                 cfg.borrow_mut().audio_input = if name == "default" {
                     String::new()
                 } else {
                     name.clone()
                 };
-                cfg.borrow().save(&data_dir);
+                cfg.borrow().save_async(&data_dir);
                 mic_test.on_devices_changed();
             }
         });
@@ -573,15 +576,19 @@ pub fn open_settings(parent: &impl IsA<gtk::Window>, deps: SettingsDeps) {
         let data_dir = deps.data_dir.clone();
         let outputs = outputs.clone();
         let mic_test = mic_test.clone();
+        let populating = populating_devices.clone();
         output_row.connect_selected_notify(move |row| {
+            if populating.get() {
+                return;
+            }
             let i = row.selected() as usize;
-            if let Some((name, _)) = outputs.get(i) {
+            if let Some((name, _)) = outputs.borrow().get(i) {
                 cfg.borrow_mut().audio_output = if name == "default" {
                     String::new()
                 } else {
                     name.clone()
                 };
-                cfg.borrow().save(&data_dir);
+                cfg.borrow().save_async(&data_dir);
                 mic_test.on_devices_changed();
             }
         });
@@ -592,21 +599,13 @@ pub fn open_settings(parent: &impl IsA<gtk::Window>, deps: SettingsDeps) {
         .description(i18n::t("settings_camera_desc"))
         .build();
 
-    let cameras = super::camera_test::list_v4l2_cameras();
-    let camera_labels: Vec<&str> = cameras.iter().map(|(_, l)| l.as_str()).collect();
+    let cameras: Rc<RefCell<Vec<(String, String)>>> =
+        Rc::new(RefCell::new(vec![(String::new(), i18n::t("camera_auto"))]));
     let camera_row = libadwaita::ComboRow::builder()
         .title(i18n::t("camera_input"))
         .subtitle(i18n::t("camera_input_subtitle"))
         .build();
-    camera_row.set_model(Some(&gtk::StringList::new(&camera_labels)));
-    {
-        let cur = deps.config.borrow().video_input.clone();
-        let idx = cameras
-            .iter()
-            .position(|(p, _)| p == &cur || (cur.is_empty() && p.is_empty()))
-            .unwrap_or(0);
-        camera_row.set_selected(idx as u32);
-    }
+    camera_row.set_model(Some(&gtk::StringList::new(&[&i18n::t("camera_auto")])));
     camera_grp.add(&camera_row);
 
     let camera_test = super::camera_test::attach_camera_test_ui(
@@ -620,13 +619,86 @@ pub fn open_settings(parent: &impl IsA<gtk::Window>, deps: SettingsDeps) {
         let data_dir = deps.data_dir.clone();
         let cameras = cameras.clone();
         let camera_test = camera_test.clone();
+        let populating = populating_devices.clone();
         camera_row.connect_selected_notify(move |row| {
+            if populating.get() {
+                return;
+            }
             let i = row.selected() as usize;
-            if let Some((path, _)) = cameras.get(i) {
+            if let Some((path, _)) = cameras.borrow().get(i) {
                 cfg.borrow_mut().video_input = path.clone();
-                cfg.borrow().save(&data_dir);
+                cfg.borrow().save_async(&data_dir);
                 camera_test.on_device_changed();
             }
+        });
+    }
+    // Discover PulseAudio & V4L2 devices asynchronously so Settings opens immediately.
+    {
+        let win_weak = win.downgrade();
+        let input_row = input_row.downgrade();
+        let output_row = output_row.downgrade();
+        let camera_row = camera_row.downgrade();
+        let inputs_slot = inputs.clone();
+        let outputs_slot = outputs.clone();
+        let cameras_slot = cameras.clone();
+        let cfg = deps.config.clone();
+        let populating = populating_devices.clone();
+        let mic_test = mic_test.clone();
+        let camera_test = Rc::downgrade(&camera_test);
+        glib::spawn_future_local(async move {
+            let Ok((found_inputs, found_outputs, found_cameras)) = gio::spawn_blocking(|| {
+                (
+                    crate::ui::pulse_sources(),
+                    crate::ui::pulse_sinks(),
+                    super::camera_test::list_v4l2_cameras(),
+                )
+            })
+            .await
+            else {
+                return;
+            };
+            if win_weak.upgrade().is_none() {
+                return;
+            }
+            populating.set(true);
+            if let Some(row) = input_row.upgrade() {
+                let labels: Vec<&str> = found_inputs.iter().map(|(_, l)| l.as_str()).collect();
+                row.set_model(Some(&gtk::StringList::new(&labels)));
+                let cur = cfg.borrow().audio_input.clone();
+                let idx = found_inputs
+                    .iter()
+                    .position(|(n, _)| n == &cur || (cur.is_empty() && n == "default"))
+                    .unwrap_or(0);
+                *inputs_slot.borrow_mut() = found_inputs;
+                row.set_selected(idx as u32);
+            }
+            if let Some(row) = output_row.upgrade() {
+                let labels: Vec<&str> = found_outputs.iter().map(|(_, l)| l.as_str()).collect();
+                row.set_model(Some(&gtk::StringList::new(&labels)));
+                let cur = cfg.borrow().audio_output.clone();
+                let idx = found_outputs
+                    .iter()
+                    .position(|(n, _)| n == &cur || (cur.is_empty() && n == "default"))
+                    .unwrap_or(0);
+                *outputs_slot.borrow_mut() = found_outputs;
+                row.set_selected(idx as u32);
+            }
+            if let Some(row) = camera_row.upgrade() {
+                let labels: Vec<&str> = found_cameras.iter().map(|(_, l)| l.as_str()).collect();
+                row.set_model(Some(&gtk::StringList::new(&labels)));
+                let cur = cfg.borrow().video_input.clone();
+                let idx = found_cameras
+                    .iter()
+                    .position(|(p, _)| p == &cur || (cur.is_empty() && p.is_empty()))
+                    .unwrap_or(0);
+                if let Some(ct) = camera_test.upgrade() {
+                    ct.refresh_idle_status_with(&found_cameras);
+                }
+                *cameras_slot.borrow_mut() = found_cameras;
+                row.set_selected(idx as u32);
+            }
+            populating.set(false);
+            mic_test.on_devices_changed();
         });
     }
 
@@ -667,7 +739,7 @@ pub fn open_settings(parent: &impl IsA<gtk::Window>, deps: SettingsDeps) {
         mic_vol.connect_value_changed(move |scale| {
             let v = scale.value();
             cfg.borrow_mut().call_mic_volume = v;
-            cfg.borrow().save(&data_dir);
+            cfg.borrow().save_async(&data_dir);
             mic_test.set_gain(v);
         });
     }
@@ -690,7 +762,7 @@ pub fn open_settings(parent: &impl IsA<gtk::Window>, deps: SettingsDeps) {
         let data_dir = deps.data_dir.clone();
         spk_vol.connect_value_changed(move |scale| {
             cfg.borrow_mut().call_spk_volume = scale.value();
-            cfg.borrow().save(&data_dir);
+            cfg.borrow().save_async(&data_dir);
         });
     }
     spk_vol_row.add_suffix(&spk_vol);

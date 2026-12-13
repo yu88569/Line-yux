@@ -223,16 +223,7 @@ pub fn open_friends(parent: &impl IsA<gtk::Window>, deps: FriendsDeps) -> Friend
 }
 
 pub fn apply_friends(ui: &FriendsUi, mut friends: Vec<ChatInfo>) {
-    friends.sort_by(|a, b| {
-        friend_sort_key(&a.name)
-            .cmp(&friend_sort_key(&b.name))
-            .then_with(|| {
-                a.name
-                    .to_lowercase()
-                    .cmp(&b.name.to_lowercase())
-                    .then_with(|| a.mid.cmp(&b.mid))
-            })
-    });
+    friends.sort_by_cached_key(|f| (friend_sort_key(&f.name), f.mid.clone()));
     *ui.friends.borrow_mut() = friends.clone();
     ui.avatars.borrow_mut().clear();
     ui.row_mids.borrow_mut().clear();
@@ -301,10 +292,8 @@ fn append_friend_row(ui: &FriendsUi, friend: &ChatInfo) {
         .build();
     if let Some(path) = friend.avatar_path.as_deref()
         && std::path::Path::new(path).exists()
-        && let Ok(pixbuf) = gdk_pixbuf::Pixbuf::from_file_at_scale(path, 80, 80, true)
     {
-        let tex = gtk::gdk::Texture::for_pixbuf(&pixbuf);
-        avatar.set_paintable(Some(&tex));
+        super::media::attach_texture_async(avatar.clone(), path.to_string(), 80);
     }
     avatar_frame.append(&avatar);
     ui.avatars.borrow_mut().insert(friend.mid.clone(), avatar);
@@ -357,17 +346,30 @@ fn filter_friend_rows_inner(
     let mids = row_mids.borrow();
     let friends = friends.borrow();
 
+    let by_mid: HashMap<&str, &ChatInfo> = if q.is_empty() {
+        HashMap::new()
+    } else {
+        friends.iter().map(|f| (f.mid.as_str(), f)).collect()
+    };
+
+    let mut rows: Vec<gtk::Widget> = Vec::with_capacity(mids.len());
+    let mut child = list.first_child();
+    while let Some(w) = child {
+        let next = w.next_sibling();
+        rows.push(w);
+        child = next;
+    }
+
     // First pass: visibility of friend rows.
     let mut visible_friend = vec![false; mids.len()];
     for (i, mid) in mids.iter().enumerate() {
         let Some(mid) = mid else { continue };
         let show = q.is_empty()
-            || friends.iter().any(|f| {
-                f.mid == *mid
-                    && (f.name.to_lowercase().contains(&q) || f.mid.to_lowercase().contains(&q))
+            || by_mid.get(mid.as_str()).is_some_and(|f| {
+                f.name.to_lowercase().contains(&q) || f.mid.to_lowercase().contains(&q)
             });
         visible_friend[i] = show;
-        if let Some(row) = list.row_at_index(i as i32) {
+        if let Some(row) = rows.get(i) {
             row.set_visible(show);
         }
     }
@@ -387,7 +389,7 @@ fn filter_friend_rows_inner(
             }
             j += 1;
         }
-        if let Some(row) = list.row_at_index(i as i32) {
+        if let Some(row) = rows.get(i) {
             row.set_visible(q.is_empty() || any);
         }
         i = j;
@@ -402,7 +404,7 @@ fn friend_sort_key(name: &str) -> (u8, u32, String) {
 }
 
 fn bucket_ord(bucket: &str) -> (u8, u32) {
-    if bucket.len() == 1 {
+    if bucket.chars().count() == 1 {
         let ch = bucket.chars().next().unwrap();
         if let Some(pos) = THAI_CONSONANTS.chars().position(|c| c == ch) {
             return (0, pos as u32);

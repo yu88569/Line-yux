@@ -13,6 +13,12 @@ impl SenderAvatars {
         self.requested.clear();
     }
 
+    pub fn clear_all(&mut self) {
+        self.slots.clear();
+        self.paths.clear();
+        self.requested.clear();
+    }
+
     pub fn ready(&mut self, sender: &str, path: &str) {
         if !std::path::Path::new(path).is_file() {
             return;
@@ -32,18 +38,7 @@ impl SenderAvatars {
 }
 
 fn load_avatar(picture: &gtk::Picture, path: String) {
-    let weak = picture.downgrade();
-    let (tx, rx) = async_channel::bounded(1);
-    std::thread::spawn(move || {
-        let _ = tx.send_blocking(crate::sticker_anim::load_scaled(&path, 80, false));
-    });
-    glib::spawn_future_local(async move {
-        if let Ok(Some(frames)) = rx.recv().await
-            && let Some(picture) = weak.upgrade()
-        {
-            apply_frames_to_picture(&picture, frames, false);
-        }
-    });
+    attach_texture_async(picture.clone(), path, 80);
 }
 
 pub(super) fn sender_avatar(state: &AppState, sender: &str) -> gtk::Overlay {

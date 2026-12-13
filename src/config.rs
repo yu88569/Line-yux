@@ -158,6 +158,15 @@ impl AppConfig {
         }
     }
 
+    /// Coalesced background save so `fsync` never blocks the GTK main thread.
+    pub fn save_async(&self, data_dir: &std::path::Path) {
+        let worker = config_saver();
+        let mut st = worker.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.pending = Some((self.clone(), data_dir.to_path_buf()));
+        st.seq = st.seq.wrapping_add(1);
+        worker.cv.notify_all();
+    }
+
     fn save_atomic(&self, data_dir: &Path) -> std::io::Result<()> {
         ensure_private_dir(data_dir)?;
         let mut normalized = self.clone();
@@ -275,6 +284,74 @@ impl AppConfig {
 
 fn finite_or(value: f64, fallback: f64) -> f64 {
     if value.is_finite() { value } else { fallback }
+}
+
+pub fn flush_pending_saves() {
+    let worker = config_saver();
+    let pending = {
+        let mut st = worker.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.pending.take()
+    };
+    if let Some((cfg, dir)) = pending {
+        cfg.save(&dir);
+    }
+}
+
+struct ConfigSaveState {
+    pending: Option<(AppConfig, PathBuf)>,
+    seq: u64,
+}
+
+struct ConfigSaver {
+    state: std::sync::Mutex<ConfigSaveState>,
+    cv: std::sync::Condvar,
+}
+
+fn config_saver() -> &'static ConfigSaver {
+    static SAVER: std::sync::OnceLock<ConfigSaver> = std::sync::OnceLock::new();
+    SAVER.get_or_init(|| {
+        let saver = ConfigSaver {
+            state: std::sync::Mutex::new(ConfigSaveState {
+                pending: None,
+                seq: 0,
+            }),
+            cv: std::sync::Condvar::new(),
+        };
+        let _ = std::thread::Builder::new()
+            .name("line-config-save".into())
+            .spawn(move || {
+                let worker = config_saver();
+                let debounce = std::time::Duration::from_millis(120);
+                loop {
+                    let mut st = worker.state.lock().unwrap_or_else(|e| e.into_inner());
+                    while st.pending.is_none() {
+                        st = worker.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                    }
+                    let seen = st.seq;
+                    let (mut st, _) = worker
+                        .cv
+                        .wait_timeout_while(st, debounce, |s| s.seq == seen)
+                        .unwrap_or_else(|e| e.into_inner());
+                    while st.seq != seen && st.pending.is_some() {
+                        let next_seen = st.seq;
+                        let (next_st, _) = worker
+                            .cv
+                            .wait_timeout_while(st, debounce, |s| s.seq == next_seen)
+                            .unwrap_or_else(|e| e.into_inner());
+                        st = next_st;
+                        if st.seq == next_seen {
+                            break;
+                        }
+                    }
+                    let job = st.pending.take();
+                    drop(st);
+                    if let Some((cfg, dir)) = job {
+                        cfg.save(&dir);
+                    }
+                }
+            });
+        saver
+    })
 }
 
 pub fn ensure_private_dir(path: &Path) -> std::io::Result<()> {

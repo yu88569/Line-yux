@@ -33,14 +33,9 @@ pub(super) fn build_media_actions(state: &AppState, msg: &MessageInfo) -> gtk::B
             .is_some(),
     );
     let mut observers = state.saved_attachment_buttons.borrow_mut();
-    observers.retain(|_, buttons| {
-        buttons.retain(|button| button.upgrade().is_some());
-        !buttons.is_empty()
-    });
-    observers
-        .entry(msg.id.clone())
-        .or_default()
-        .push(open.downgrade());
+    let bucket = observers.entry(msg.id.clone()).or_default();
+    bucket.retain(|button| button.upgrade().is_some());
+    bucket.push(open.downgrade());
     drop(observers);
     let s = state.clone();
     let id = msg.id.clone();

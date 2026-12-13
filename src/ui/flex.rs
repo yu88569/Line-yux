@@ -3,7 +3,6 @@ use gtk::prelude::*;
 use serde::Deserialize;
 use serde_json::Value;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 type Activate = Rc<dyn Fn(FlexAction)>;
 
@@ -484,15 +483,23 @@ fn style(widget: &impl IsA<gtk::Widget>, css: &str) {
     if css.is_empty() {
         return;
     }
-    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-    let name = format!("flex-{}", NEXT_ID.fetch_add(1, Ordering::Relaxed));
-    let previous_name = widget.widget_name();
-    if !previous_name.starts_with("flex-") {
-        widget.set_widget_name(&name);
+    thread_local! {
+        static FLEX_CSS_CACHE: std::cell::RefCell<std::collections::HashMap<String, gtk::CssProvider>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
     }
-    let name = widget.widget_name();
-    let provider = gtk::CssProvider::new();
-    provider.load_from_string(&format!("#{name} {{ {css} }}"));
+    let provider = FLEX_CSS_CACHE.with(|cache| {
+        let mut map = cache.borrow_mut();
+        if let Some(existing) = map.get(css) {
+            return existing.clone();
+        }
+        let provider = gtk::CssProvider::new();
+        provider.load_from_string(&format!("* {{ {css} }}"));
+        if map.len() >= 512 {
+            map.clear();
+        }
+        map.insert(css.to_string(), provider.clone());
+        provider
+    });
     #[allow(deprecated)]
     widget
         .style_context()

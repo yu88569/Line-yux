@@ -9,7 +9,7 @@ pub(super) struct QrPayload {
 
 impl QrPayload {
     fn new(text: String) -> Self {
-        let http_url = reqwest::Url::parse(&text)
+        let http_url = url::Url::parse(&text)
             .ok()
             .filter(|url| {
                 matches!(url.scheme(), "http" | "https")

@@ -1022,7 +1022,9 @@ fn render_list(state: &AppState, session: &NotesSession) {
             return;
         }
         ListPhase::Empty => {
-            session.list_empty_label.set_text(&crate::i18n::t("notes_empty"));
+            session
+                .list_empty_label
+                .set_text(&crate::i18n::t("notes_empty"));
             session.list_stack.set_visible_child_name("empty");
             return;
         }
@@ -1044,7 +1046,9 @@ fn render_list(state: &AppState, session: &NotesSession) {
 
     match page_state {
         PageState::Available => {
-            session.list_more_btn.set_label(&crate::i18n::t("notes_more"));
+            session
+                .list_more_btn
+                .set_label(&crate::i18n::t("notes_more"));
             session.list_more_btn.set_sensitive(true);
             session.list_more_btn.set_visible(true);
             session.list_footer_status.set_visible(false);
@@ -1284,7 +1288,10 @@ fn render_detail(session: &NotesSession) {
 
     let meta_text = format!(
         "{} · {}",
-        crate::i18n::tf("notes_likes_count", &[("count", &note.like_count.to_string())]),
+        crate::i18n::tf(
+            "notes_likes_count",
+            &[("count", &note.like_count.to_string())]
+        ),
         crate::i18n::tf(
             "notes_comments_count",
             &[("count", &note.comment_count.to_string())],
@@ -1298,7 +1305,10 @@ fn render_detail(session: &NotesSession) {
             ambiguous_timeout,
         } => {
             if ambiguous_timeout {
-                Some(format!("{message}\n{}", crate::i18n::t("notes_timeout_warning")))
+                Some(format!(
+                    "{message}\n{}",
+                    crate::i18n::t("notes_timeout_warning")
+                ))
             } else {
                 Some(message)
             }
@@ -1334,11 +1344,9 @@ fn render_comments(session: &NotesSession) {
         )
     };
     let count = note_comment_count.max(comments.len() as u32);
-    session.comments_heading.set_text(&format!(
-        "{} ({})",
-        crate::i18n::t("notes_comments"),
-        count
-    ));
+    session
+        .comments_heading
+        .set_text(&format!("{} ({})", crate::i18n::t("notes_comments"), count));
 
     clear_box(&session.comments_box);
     match phase {
@@ -1517,7 +1525,9 @@ fn render_editor(session: &NotesSession) {
         EditorMode::Create => ("notes_new", "notes_post"),
         EditorMode::Edit { .. } => ("notes_edit", "notes_save"),
     };
-    session.editor_title_label.set_text(&crate::i18n::t(title_key));
+    session
+        .editor_title_label
+        .set_text(&crate::i18n::t(title_key));
     match write_state {
         WriteState::Idle => {
             session.editor_input.set_sensitive(true);
@@ -2168,10 +2178,7 @@ pub(super) fn detail_failed(
     {
         let mut model = session.model.borrow_mut();
         if model.detail_gen != request_gen
-            || model
-                .selected_note
-                .as_ref()
-                .is_none_or(|n| n.id != note_id)
+            || model.selected_note.as_ref().is_none_or(|n| n.id != note_id)
         {
             return;
         }
@@ -2349,10 +2356,7 @@ pub(super) fn delete_failed(
     {
         let mut model = session.model.borrow_mut();
         if model.delete_write_gen != write_gen
-            || model
-                .selected_note
-                .as_ref()
-                .is_none_or(|n| n.id != note_id)
+            || model.selected_note.as_ref().is_none_or(|n| n.id != note_id)
         {
             return;
         }
@@ -2381,10 +2385,7 @@ pub(super) fn comments_ready(
     {
         let model = session.model.borrow();
         if model.comments_gen != request_gen
-            || model
-                .selected_note
-                .as_ref()
-                .is_none_or(|n| n.id != note_id)
+            || model.selected_note.as_ref().is_none_or(|n| n.id != note_id)
         {
             return;
         }
@@ -2463,10 +2464,7 @@ pub(super) fn comments_failed(
     {
         let mut model = session.model.borrow_mut();
         if model.comments_gen != request_gen
-            || model
-                .selected_note
-                .as_ref()
-                .is_none_or(|n| n.id != note_id)
+            || model.selected_note.as_ref().is_none_or(|n| n.id != note_id)
         {
             return;
         }
@@ -2500,10 +2498,7 @@ pub(super) fn comment_create_ready(
     {
         let mut model = session.model.borrow_mut();
         if model.comment_write_gen != write_gen
-            || model
-                .selected_note
-                .as_ref()
-                .is_none_or(|n| n.id != note_id)
+            || model.selected_note.as_ref().is_none_or(|n| n.id != note_id)
         {
             return;
         }
@@ -2544,10 +2539,7 @@ pub(super) fn comment_create_failed(
     {
         let mut model = session.model.borrow_mut();
         if model.comment_write_gen != write_gen
-            || model
-                .selected_note
-                .as_ref()
-                .is_none_or(|n| n.id != note_id)
+            || model.selected_note.as_ref().is_none_or(|n| n.id != note_id)
         {
             return;
         }
@@ -2594,7 +2586,13 @@ pub(super) fn fail_pending_notes(state: &AppState) {
                 chat_mid,
                 note_id,
                 request_gen,
-            } => detail_failed(&session, &chat_mid, &note_id, request_gen, "protocol_offline"),
+            } => detail_failed(
+                &session,
+                &chat_mid,
+                &note_id,
+                request_gen,
+                "protocol_offline",
+            ),
             Pending::NoteCreate {
                 session,
                 chat_mid,
@@ -2631,7 +2629,9 @@ pub(super) fn fail_pending_notes(state: &AppState) {
                 chat_mid,
                 note_id,
                 write_gen,
-            } => comment_create_failed(&session, &chat_mid, &note_id, write_gen, "protocol_offline"),
+            } => {
+                comment_create_failed(&session, &chat_mid, &note_id, write_gen, "protocol_offline")
+            }
             _ => {}
         }
     }
@@ -2667,7 +2667,10 @@ mod tests {
                     return parsed;
                 }
             }
-            assert!(std::time::Instant::now() < deadline, "timed out reading requests log");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out reading requests log"
+            );
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
     }
@@ -2692,7 +2695,13 @@ mod tests {
         }
     }
 
-    fn respond(state: &AppState, id: u64, ok: bool, result: serde_json::Value, error: Option<&str>) {
+    fn respond(
+        state: &AppState,
+        id: u64,
+        ok: bool,
+        result: serde_json::Value,
+        error: Option<&str>,
+    ) {
         handle_event(
             state,
             ProtocolEvent::Response {
@@ -2971,7 +2980,13 @@ mod tests {
         assert!(!session.editor_submit_btn.is_sensitive());
 
         // Timeout failure preserves draft and shows timeout warning.
-        respond(&state, create_id, false, serde_json::Value::Null, Some("request timed out"));
+        respond(
+            &state,
+            create_id,
+            false,
+            serde_json::Value::Null,
+            Some("request timed out"),
+        );
         assert_eq!(
             text_view_string(&session.editor_input),
             "โน้ตใหม่บรรทัด 1\nบรรทัด 2"
@@ -2988,7 +3003,17 @@ mod tests {
             &state,
             retry_create_id,
             true,
-            sample_note_json("2001", &group_a, Some(&my_mid), "ฉัน", true, "โน้ตใหม่บรรทัด 1\nบรรทัด 2", 0, true, None),
+            sample_note_json(
+                "2001",
+                &group_a,
+                Some(&my_mid),
+                "ฉัน",
+                true,
+                "โน้ตใหม่บรรทัด 1\nบรรทัด 2",
+                0,
+                true,
+                None,
+            ),
             None,
         );
         assert_eq!(
@@ -3079,7 +3104,13 @@ mod tests {
         assert_eq!(reqs.len(), current_req_count + 1);
         assert_eq!(reqs.last().unwrap()["method"], "create_note_comment");
         let cmt_create_id = reqs.last().unwrap()["id"].as_u64().unwrap();
-        respond(&state, cmt_create_id, false, serde_json::Value::Null, Some("server error"));
+        respond(
+            &state,
+            cmt_create_id,
+            false,
+            serde_json::Value::Null,
+            Some("server error"),
+        );
         assert_eq!(text_view_string(&session.comment_input), "คอมเมนต์ภาษาไทย");
         assert!(session.comment_retry_btn.is_visible());
 
@@ -3088,7 +3119,8 @@ mod tests {
         session.detail_delete_btn.emit_clicked();
         drain();
         let dialog = session.model.borrow().confirm_dialog.clone().unwrap();
-        let cancel_btn = find_button_by_label(dialog.upcast_ref(), &crate::i18n::t("notes_cancel")).unwrap();
+        let cancel_btn =
+            find_button_by_label(dialog.upcast_ref(), &crate::i18n::t("notes_cancel")).unwrap();
         cancel_btn.emit_clicked();
         drain();
         assert_eq!(read_requests(&log).len(), before_del);
@@ -3106,7 +3138,13 @@ mod tests {
         assert_eq!(reqs.last().unwrap()["method"], "delete_note");
         assert_eq!(reqs.last().unwrap()["params"]["noteId"], "1001");
         let del_id = reqs.last().unwrap()["id"].as_u64().unwrap();
-        respond(&state, del_id, true, serde_json::json!({"deleted": true}), None);
+        respond(
+            &state,
+            del_id,
+            true,
+            serde_json::json!({"deleted": true}),
+            None,
+        );
         assert_eq!(
             session.view_stack.visible_child_name().as_deref(),
             Some("list")

@@ -41,7 +41,18 @@ pub struct SidecarStatus {
 }
 
 impl Sidecar {
+    #[cfg(test)]
     pub fn spawn(repo_root: &Path, data_dir: &Path) -> Result<Self> {
+        crate::config::ensure_private_dir(data_dir)?;
+        let cfg = crate::config::AppConfig::load(data_dir);
+        Self::spawn_with_config(repo_root, data_dir, &cfg)
+    }
+
+    pub fn spawn_with_config(
+        repo_root: &Path,
+        data_dir: &Path,
+        cfg: &crate::config::AppConfig,
+    ) -> Result<Self> {
         let (tx, rx) = async_channel::bounded::<(u64, ProtocolEvent)>(1024);
         let pending_ids = Arc::new(Mutex::new(HashSet::new()));
         let (timeout_tx, timeout_rx) = std::sync::mpsc::channel();
@@ -58,18 +69,32 @@ impl Sidecar {
             repo_root: repo_root.to_path_buf(),
             data_dir: data_dir.to_path_buf(),
         };
-        sidecar.start_process()?;
+        sidecar.start_process_with_config(Some(cfg))?;
         Ok(sidecar)
     }
 
     fn start_process(&self) -> Result<()> {
+        self.start_process_with_config(None)
+    }
+
+    fn start_process_with_config(
+        &self,
+        initial_cfg: Option<&crate::config::AppConfig>,
+    ) -> Result<()> {
         let script = self.repo_root.join("protocol/src/main.ts");
         let compiled = self.repo_root.join("protocol/line-gtk-protocol");
         if !compiled.is_file() && !script.exists() {
             return Err(anyhow!("protocol sidecar missing at {}", script.display()));
         }
         crate::config::ensure_private_dir(&self.data_dir)?;
-        let cfg = crate::config::AppConfig::load(&self.data_dir);
+        let owned_cfg;
+        let cfg = match initial_cfg {
+            Some(c) => c,
+            None => {
+                owned_cfg = crate::config::AppConfig::load(&self.data_dir);
+                &owned_cfg
+            }
+        };
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
 
         let (mut command, runtime) = if compiled.is_file() {
@@ -100,19 +125,19 @@ impl Sidecar {
             .env("LINE_GTK_CACHE_RETENTION", cfg.cache_retention.clone())
             .env("LINE_GTK_AUDIO_INPUT", {
                 if cfg.audio_input.is_empty() {
-                    "default".into()
+                    "default"
                 } else {
-                    cfg.audio_input
+                    cfg.audio_input.as_str()
                 }
             })
             .env("LINE_GTK_AUDIO_OUTPUT", {
                 if cfg.audio_output.is_empty() {
-                    "default".into()
+                    "default"
                 } else {
-                    cfg.audio_output
+                    cfg.audio_output.as_str()
                 }
             })
-            .env("LINE_GTK_VIDEO_INPUT", cfg.video_input)
+            .env("LINE_GTK_VIDEO_INPUT", &cfg.video_input)
             .env(
                 "PATH",
                 format!(
@@ -640,13 +665,19 @@ fn read_loop<R: std::io::Read>(
     current_generation: Arc<AtomicU64>,
     generation: u64,
 ) {
-    let reader = BufReader::new(stdout);
-    for line in reader.lines() {
+    let mut reader = BufReader::with_capacity(64 * 1024, stdout);
+    let mut raw_line = String::with_capacity(4096);
+    loop {
         if current_generation.load(Ordering::SeqCst) != generation {
             break;
         }
-        let Ok(line) = line else { break };
-        let line = line.trim();
+        raw_line.clear();
+        match reader.read_line(&mut raw_line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(_) => break,
+        }
+        let line = raw_line.trim();
         if line.is_empty() {
             continue;
         }
@@ -656,7 +687,7 @@ fn read_loop<R: std::io::Read>(
             continue;
         }
         match serde_json::from_str::<Response>(line) {
-            Ok(resp) => {
+            Ok(mut resp) => {
                 if let Some(event) = resp.event.as_deref() {
                     let ev = match event {
                         "ready" => ProtocolEvent::Ready {
@@ -751,8 +782,8 @@ fn read_loop<R: std::io::Read>(
                         },
                         "listening" => ProtocolEvent::Listening,
                         "message" => {
-                            if let Some(msg) = resp.extra.get("message") {
-                                match serde_json::from_value(msg.clone()) {
+                            if let Some(msg) = resp.extra.get_mut("message").map(Value::take) {
+                                match serde_json::from_value(msg) {
                                     Ok(m) => ProtocolEvent::Message(Box::new(m)),
                                     Err(e) => ProtocolEvent::Error(e.to_string()),
                                 }
@@ -763,8 +794,8 @@ fn read_loop<R: std::io::Read>(
                         "chats" => {
                             let chats = resp
                                 .extra
-                                .get("chats")
-                                .cloned()
+                                .get_mut("chats")
+                                .map(Value::take)
                                 .and_then(|v| serde_json::from_value(v).ok())
                                 .unwrap_or_default();
                             let cached = resp
@@ -784,8 +815,8 @@ fn read_loop<R: std::io::Read>(
                                 .to_string();
                             let messages = resp
                                 .extra
-                                .get("messages")
-                                .cloned()
+                                .get_mut("messages")
+                                .map(Value::take)
                                 .and_then(|v| serde_json::from_value(v).ok())
                                 .unwrap_or_default();
                             ProtocolEvent::Messages { chat_mid, messages }
@@ -807,8 +838,8 @@ fn read_loop<R: std::io::Read>(
                         "friends_updated" => {
                             let friends = resp
                                 .extra
-                                .get("friends")
-                                .cloned()
+                                .get_mut("friends")
+                                .map(Value::take)
                                 .and_then(|v| {
                                     serde_json::from_value::<Vec<crate::protocol::ChatInfo>>(v).ok()
                                 })
@@ -816,7 +847,7 @@ fn read_loop<R: std::io::Read>(
                             ProtocolEvent::FriendsUpdated { friends }
                         }
                         "chat_upsert" => {
-                            let chat = resp.extra.get("chat").cloned().and_then(|v| {
+                            let chat = resp.extra.get_mut("chat").map(Value::take).and_then(|v| {
                                 serde_json::from_value::<crate::protocol::ChatInfo>(v).ok()
                             });
                             match chat {
@@ -1107,10 +1138,19 @@ fn spawn_timeout_worker(
         .spawn(move || {
             let mut deadlines = Vec::<(u64, Instant, u64)>::new();
             loop {
-                match rx.recv_timeout(Duration::from_millis(250)) {
-                    Ok(item) => deadlines.push(item),
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                if deadlines.is_empty() {
+                    match rx.recv() {
+                        Ok(item) => deadlines.push(item),
+                        Err(_) => break,
+                    }
+                } else {
+                    let earliest = deadlines.iter().map(|d| d.1).min().unwrap();
+                    let wait = earliest.saturating_duration_since(Instant::now());
+                    match rx.recv_timeout(wait) {
+                        Ok(item) => deadlines.push(item),
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    }
                 }
                 while let Ok(item) = rx.try_recv() {
                     deadlines.push(item);

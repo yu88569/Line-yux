@@ -104,6 +104,7 @@ pub(super) fn handle_event(state: &AppState, ev: ProtocolEvent) {
             locations::fail_pending_locations(state);
             message_share::fail_pending_shares(state);
             notes::fail_pending_notes(state);
+            state.pending.borrow_mut().clear();
             *state.session_ready.borrow_mut() = false;
             hide_upload_progress(state);
             if should_preserve_shell_on_session_failure(reason, saved_auth_exists(&state.data_dir))
@@ -1125,6 +1126,7 @@ pub(super) fn handle_event(state: &AppState, ev: ProtocolEvent) {
             locations::fail_pending_locations(state);
             message_share::fail_pending_shares(state);
             chat_media_viewer::fail_pending_chat_media(state, &crate::i18n::t("protocol_offline"));
+            state.pending.borrow_mut().clear();
             if !*state.restarting.borrow() {
                 tracing::warn!(code, "protocol engine exited unexpectedly");
                 schedule_sidecar_recovery(state);
