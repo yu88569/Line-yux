@@ -11,11 +11,14 @@ import { incomingReply } from "./replies.ts";
 
 import { Client, TalkMessage } from "@evex/linejs";
 import { loginWithAuthToken } from "./line_login.ts";
-import { FileStorage } from "@evex/linejs/storage";
 import { fromFileUrl, join } from "@std/path";
-import { atomicWriteJson, ensurePrivateDir } from "./storage.ts";
+import {
+  atomicWriteJson,
+  CachedFileStorage,
+  ensurePrivateDir,
+} from "./storage.ts";
 import { AuthStore, LineDevice } from "./auth.ts";
-import { CachePolicy, policyFor } from "./cache_policy.ts";
+import { CachePolicy, FOREVER_MS, policyFor } from "./cache_policy.ts";
 import { picturePathOf, profileUrl } from "./contacts.ts";
 import { coerceI64, messageChatMid, normalizeRaw } from "./messages.ts";
 import {
@@ -63,14 +66,18 @@ type Json = Record<string, unknown>;
 
 const dataDir = Deno.env.get("LINE_GTK_DATA") ??
   join(Deno.env.get("HOME") ?? ".", ".local", "share", "line-gtk");
-await ensurePrivateDir(dataDir);
 const cacheDir = join(dataDir, "cache");
 const avatarDir = join(cacheDir, "avatars");
 const mediaDir = join(cacheDir, "media");
 const stickerDir = join(cacheDir, "stickers");
-await ensurePrivateDir(avatarDir);
-await ensurePrivateDir(mediaDir);
-await ensurePrivateDir(stickerDir);
+const msgDiskDir = join(cacheDir, "messages");
+await Promise.all([
+  ensurePrivateDir(dataDir),
+  ensurePrivateDir(avatarDir),
+  ensurePrivateDir(mediaDir),
+  ensurePrivateDir(stickerDir),
+  ensurePrivateDir(msgDiskDir),
+]);
 
 const storagePath = join(dataDir, "linejs-storage.json");
 const authStore = new AuthStore(dataDir);
@@ -84,8 +91,6 @@ const lineLegy = {
 } as const;
 const chatCachePath = join(cacheDir, "chats.json");
 const contactCachePath = join(cacheDir, "contacts.json");
-const msgDiskDir = join(cacheDir, "messages");
-await ensurePrivateDir(msgDiskDir);
 
 let cacheRetention = (Deno.env.get("LINE_GTK_CACHE_RETENTION") || "smart")
   .toLowerCase();
@@ -116,7 +121,7 @@ function cachePolicy(): CachePolicy {
   return cachePolicyState;
 }
 const AVATAR_CONCURRENCY = 3;
-const MEDIA_CONCURRENCY = 1;
+const MEDIA_CONCURRENCY = 3;
 const PREVIEW_CONCURRENCY = 2;
 const PREVIEW_TOP = 28;
 const MEDIA_FIRST_BATCH = 5;
@@ -204,7 +209,10 @@ function cancelBootRestore() {
 function activateClient(next: Client | null, device: LineDevice = LINE_DEVICE) {
   disposeTokenPersistence?.();
   disposeTokenPersistence = null;
-  if (client !== next) listener.stop();
+  if (client !== next) {
+    listener.stop();
+    rawMessageBatchCache.clear();
+  }
   client = next;
   if (next) {
     disposeTokenPersistence = bindAuthTokenPersistence(next, {
@@ -271,18 +279,6 @@ const {
   downloadAudioBytes,
 } = mediaCache;
 
-const messageView = createMessageView({
-  normType,
-  existingFullImage,
-  existingImage,
-  mediaDest,
-  thumbDest,
-  isValidAudioFile,
-  uiMediaPath,
-  stickerDir,
-});
-const { previewLang, previewLine, extractFlex, forUiMessages } = messageView;
-
 const stickers = createStickerService({
   getClient: () => client,
   dataDir,
@@ -300,6 +296,19 @@ const stickers = createStickerService({
   ok,
   fail,
 });
+
+const messageView = createMessageView({
+  normType,
+  existingFullImage,
+  existingImage,
+  mediaDest,
+  thumbDest,
+  isValidAudioFile,
+  uiMediaPath,
+  isStickerAnimMissing: (stickerId) => stickers.isAnimationMissing(stickerId),
+  stickerDir,
+});
+const { previewLang, previewLine, extractFlex, forUiMessages } = messageView;
 
 const outgoingMedia = createOutgoingMedia({
   getClient: () => client,
@@ -426,6 +435,7 @@ const commands = createCommandService({
   hydrateAvatars,
   hydratePreviews,
   bumpMediaEpoch,
+  rememberRawMessages,
   loadDiskMessages,
   saveDiskMessages,
   forUiMessages,
@@ -487,10 +497,6 @@ function cancelBackgroundWork() {
   }
 }
 
-function sleep(ms: number) {
-  return new Promise((r) => setTimeout(r, ms));
-}
-
 function normType(t: unknown): string {
   if (typeof t === "number") {
     // Matches @evex/linejs-types ContentType enum.
@@ -537,50 +543,104 @@ function patchE2eeGuards() {
   patchMessageDecryption(client.base.e2ee);
 }
 
+const RAW_BATCH_TTL_MS = 20_000;
+const RAW_BATCH_MAX_CHATS = 5;
+const rawMessageBatchCache = new Map<
+  string,
+  { at: number; messages: unknown[] }
+>();
+
+function rememberRawMessages(chatMid: string, messages: unknown[]) {
+  if (!chatMid || !messages.length) return;
+  rawMessageBatchCache.delete(chatMid);
+  rawMessageBatchCache.set(chatMid, { at: Date.now(), messages });
+  while (rawMessageBatchCache.size > RAW_BATCH_MAX_CHATS) {
+    const oldestKey = rawMessageBatchCache.keys().next().value;
+    if (!oldestKey) break;
+    rawMessageBatchCache.delete(oldestKey);
+  }
+}
+
 async function refetchMessageData(
   chatMid: string,
   messageId: string,
   opts: { allowNonImage?: boolean } = {},
 ): Promise<{ buf: Uint8Array; mime: string; fileName: string | null } | null> {
   if (!client) return null;
-  let cursor = boxCursor.get(chatMid);
-  if (!cursor) {
-    try {
-      const boxes = await client.base.talk.getMessageBoxes({
-        messageBoxListRequest: {},
-      });
-      for (const box of boxes.messageBoxes ?? []) {
-        storeBoxCursor(String(box.id ?? ""), box.lastDeliveredMessageId);
+  const cachedBatch = rawMessageBatchCache.get(chatMid);
+  let raw = cachedBatch && Date.now() - cachedBatch.at < RAW_BATCH_TTL_MS
+    ? cachedBatch.messages.find((m) =>
+      String((m as { id?: unknown })?.id) === messageId
+    )
+    : undefined;
+
+  if (!raw) {
+    let cursor = boxCursor.get(chatMid);
+    if (!cursor) {
+      try {
+        await dedupe("boxes", async () => {
+          const boxes = await client!.base.talk.getMessageBoxes({
+            messageBoxListRequest: {},
+          });
+          for (const box of boxes.messageBoxes ?? []) {
+            storeBoxCursor(String(box.id ?? ""), box.lastDeliveredMessageId);
+          }
+        });
+        cursor = boxCursor.get(chatMid);
+      } catch {
+        return null;
       }
-      cursor = boxCursor.get(chatMid);
-    } catch {
+    }
+    if (!cursor) return null;
+    try {
+      const messages = await dedupe(`rawBatch:${chatMid}`, async () => {
+        const fetched = await client!.base.talk
+          .getPreviousMessagesV2WithRequest(
+            {
+              request: {
+                messageBoxId: chatMid,
+                endMessageId: {
+                  messageId: cursor!.messageId,
+                  deliveredTime: cursor!.deliveredTime,
+                },
+                messagesCount: 100,
+              },
+            },
+          );
+        rememberRawMessages(chatMid, fetched);
+        return fetched;
+      });
+      raw = messages.find((m) => String(m.id) === messageId);
+    } catch (e) {
+      console.error("[refetchMessageData]", messageId, e);
       return null;
     }
   }
-  if (!cursor) return null;
+  if (!raw) return null;
   try {
-    const messages = await client.base.talk.getPreviousMessagesV2WithRequest({
-      request: {
-        messageBoxId: chatMid,
-        endMessageId: {
-          messageId: cursor.messageId,
-          deliveredTime: cursor.deliveredTime,
-        },
-        messagesCount: 100,
-      },
-    });
-    const raw = messages.find((m) => String(m.id) === messageId);
-    if (!raw) return null;
     const tm = await fromRawTalkSafe(raw);
     const blob = await tm.getData(false);
     const buf = new Uint8Array(await blob.arrayBuffer());
     if (!opts.allowNonImage && !isImageBytes(buf)) return null;
-    const metadata = normType(raw.contentType) === "FILE"
+    const rawMsg = raw as {
+      contentType?: unknown;
+      contentMetadata?: Record<string, string>;
+      text?: string;
+      chunks?: Uint8Array[];
+    };
+    const metadata = normType(rawMsg.contentType) === "FILE"
       ? await resolveFileMetadata({
-        metadata: raw.contentMetadata ?? {},
-        text: raw.text,
-        chunks: raw.chunks,
-        decryptEnvelope: () => client!.base.e2ee.decryptE2EEDataMessage(raw),
+        metadata: rawMsg.contentMetadata ?? {},
+        text: rawMsg.text,
+        chunks: rawMsg.chunks,
+        decryptEnvelope: () =>
+          client!.base.e2ee.decryptE2EEDataMessage(
+            raw as Parameters<
+              NonNullable<
+                typeof client
+              >["base"]["e2ee"]["decryptE2EEDataMessage"]
+            >[0],
+          ),
       })
       : { fileName: null };
     return {
@@ -753,7 +813,10 @@ async function saveDiskMessages(chatMid: string, messages: Json[]) {
 
 let contactsAt = 0;
 
-async function refreshContactIndex(force = false) {
+async function refreshContactIndex(
+  force = false,
+  knownBoxUserMids?: string[],
+) {
   if (!client) return;
   if (
     !force &&
@@ -762,83 +825,112 @@ async function refreshContactIndex(force = false) {
   ) {
     return;
   }
-  const ids: string[] = await client.base.talk.getAllContactIds({});
-  // Include open message boxes so bots/OA resolve even if not in the friend list.
-  let boxesLoaded = false;
-  try {
-    const boxes = await client.base.talk.getMessageBoxes({
-      messageBoxListRequest: {},
-    });
-    for (const box of boxes.messageBoxes ?? []) {
-      const mid = String(box.id ?? "");
-      if (mid.startsWith("u") && !ids.includes(mid)) ids.push(mid);
+  await dedupe("refresh_contacts", async () => {
+    if (!client) return;
+    if (
+      !force &&
+      Date.now() - contactsAt < cachePolicy().contactsRefresh &&
+      contactIndex.size > 0
+    ) {
+      return;
     }
-    boxesLoaded = true;
-  } catch { /* ignore */ }
-
-  // Chunk to avoid huge thrift payloads
-  const chunk = 40;
-  for (let i = 0; i < ids.length; i += chunk) {
-    const slice = ids.slice(i, i + chunk);
-    try {
-      const contacts = await client.base.talk.getContacts({ mids: slice });
-      for (const c of contacts ?? []) {
-        const mid = String(c.mid ?? "");
-        if (!mid) continue;
-        const kind = isOfficialAccountContact(
-            c as {
-              type?: string | number;
-              capableBuddy?: boolean;
-              attributes?: number;
-            },
-          )
-          ? "bot"
-          : "dm";
-        contactIndex.set(mid, {
-          name: c.displayName || mid,
-          picturePath: picturePathOf({
-            picturePath: c.picturePath,
-            pictureStatus: c.pictureStatus,
-          }),
-          kind,
-          muted: !!(c as { notificationDisabled?: boolean })
-            .notificationDisabled,
-        });
+    const ids: string[] = await client.base.talk.getAllContactIds({});
+    const idSet = new Set(ids);
+    // Include open message boxes so bots/OA resolve even if not in the friend list.
+    let boxesLoaded = false;
+    if (knownBoxUserMids && knownBoxUserMids.length > 0) {
+      for (const mid of knownBoxUserMids) {
+        if (mid.startsWith("u") && !idSet.has(mid)) {
+          idSet.add(mid);
+          ids.push(mid);
+        }
       }
-    } catch (e) {
-      console.error("[contacts chunk]", e);
-      for (const mid of slice) {
-        try {
-          const c = await client.base.talk.getContact({ mid });
+      boxesLoaded = true;
+    } else {
+      try {
+        const boxes = await client.base.talk.getMessageBoxes({
+          messageBoxListRequest: {},
+        });
+        for (const box of boxes.messageBoxes ?? []) {
+          const mid = String(box.id ?? "");
+          if (mid.startsWith("u") && !idSet.has(mid)) {
+            idSet.add(mid);
+            ids.push(mid);
+          }
+        }
+        boxesLoaded = true;
+      } catch { /* ignore */ }
+    }
+
+    // Chunk to avoid huge thrift payloads; fetch chunks with bounded concurrency.
+    const chunk = 40;
+    const slices: string[][] = [];
+    for (let i = 0; i < ids.length; i += chunk) {
+      slices.push(ids.slice(i, i + chunk));
+    }
+    await mapPool(slices, 3, async (slice) => {
+      if (!client) return;
+      try {
+        const contacts = await client.base.talk.getContacts({ mids: slice });
+        for (const c of contacts ?? []) {
+          const mid = String(c.mid ?? "");
+          if (!mid) continue;
+          const kind = isOfficialAccountContact(
+              c as {
+                type?: string | number;
+                capableBuddy?: boolean;
+                attributes?: number;
+              },
+            )
+            ? "bot"
+            : "dm";
           contactIndex.set(mid, {
             name: c.displayName || mid,
             picturePath: picturePathOf({
               picturePath: c.picturePath,
               pictureStatus: c.pictureStatus,
             }),
-            kind: isOfficialAccountContact(
-                c as {
-                  type?: string | number;
-                  capableBuddy?: boolean;
-                  attributes?: number;
-                },
-              )
-              ? "bot"
-              : "dm",
+            kind,
             muted: !!(c as { notificationDisabled?: boolean })
               .notificationDisabled,
           });
-        } catch {
-          /* bot/OA without contact entry */
         }
+      } catch (e) {
+        console.error("[contacts chunk]", e);
+        await mapPool(slice, 4, async (mid) => {
+          if (!client) return;
+          try {
+            const c = await client.base.talk.getContact({ mid });
+            contactIndex.set(mid, {
+              name: c.displayName || mid,
+              picturePath: picturePathOf({
+                picturePath: c.picturePath,
+                pictureStatus: c.pictureStatus,
+              }),
+              kind: isOfficialAccountContact(
+                  c as {
+                    type?: string | number;
+                    capableBuddy?: boolean;
+                    attributes?: number;
+                  },
+                )
+                ? "bot"
+                : "dm",
+              muted: !!(c as { notificationDisabled?: boolean })
+                .notificationDisabled,
+            });
+          } catch {
+            /* bot/OA without contact entry */
+          }
+        });
       }
+    });
+    if (boxesLoaded) {
+      pruneUserContacts(contactIndex, idSet);
     }
-  }
-  if (boxesLoaded) {
-    pruneUserContacts(contactIndex, new Set(ids));
-  }
-  contactsAt = Date.now();
-  await saveDiskContacts();
+    contactsAt = Date.now();
+    await saveDiskContacts();
+  });
 }
 
 async function summarizeTalkMessage(
@@ -1201,6 +1293,16 @@ async function hydrateMedia(
         if (!epochOk()) return;
         path = await stickers.ensureImage(stkId);
         if (path) {
+          m.imagePath = path;
+          m.needsMedia = false;
+          const cached = msgCache.get(chatMid);
+          if (cached) {
+            const row = cached.messages.find((x) => String(x.id) === id);
+            if (row) {
+              row.imagePath = path;
+              row.needsMedia = false;
+            }
+          }
           emitEvent("media_ready", { chatMid, messageId: id, imagePath: path });
         } else {
           failOne(id);
@@ -1274,7 +1376,16 @@ async function hydrateMedia(
         return;
       }
 
-      path = await existingFullImage(id);
+      if (ct === "VIDEO") {
+        const existingMp4 = await existingFile(mediaDest(id, "mp4"));
+        if (existingMp4) {
+          path = await existingImage(thumbDest(id)) ||
+            await outgoingMedia.extractVideoThumb(existingMp4, id);
+        }
+      }
+      if (!path && ct !== "VIDEO") {
+        path = await existingFullImage(id);
+      }
 
       if (!path && typeof m.imageUrl === "string" && m.imageUrl) {
         path = await cacheUrl(m.imageUrl, fullDest(id, "jpg"));
@@ -1366,7 +1477,6 @@ async function hydrateMedia(
           imagePath: m.imagePath,
           filePath: m.filePath ?? (ct === "VIDEO" ? null : path),
         });
-        await sleep(30);
       } else if (epochOk()) {
         // Still show thumb in UI if we have one; mark failed only when nothing.
         const thumb = await existingImage(thumbDest(id));
@@ -1393,7 +1503,6 @@ async function hydrateMedia(
 
   await mapPool(first, MEDIA_CONCURRENCY, (m) => work(m));
   if (!epochOk()) return;
-  await sleep(120);
   await mapPool(rest, MEDIA_CONCURRENCY, (m) => work(m));
 }
 
@@ -1409,20 +1518,27 @@ async function hydratePreviews(chats: ChatRow[]) {
     .slice(0, PREVIEW_TOP);
   if (!need.length) return;
 
+  let changed = false;
+  const chatRowByMid = new Map<string, ChatRow>(
+    (chatCache?.chats ?? []).map((r) => [r.mid, r]),
+  );
+
   await mapPool(need, PREVIEW_CONCURRENCY, async (c) => {
     if (!client || !stdoutAlive || workGen !== gen) return;
     try {
       let cursor = boxCursor.get(c.mid);
       if (!cursor) {
         // refresh cursors cheaply only when missing
-        const boxes = await client.base.talk.getMessageBoxes({
-          messageBoxListRequest: {},
+        await dedupe("boxes", async () => {
+          const boxes = await client!.base.talk.getMessageBoxes({
+            messageBoxListRequest: {},
+          });
+          if (!client || workGen !== gen) return;
+          for (const box of boxes.messageBoxes ?? []) {
+            const mid = String(box.id ?? "");
+            storeBoxCursor(mid, box.lastDeliveredMessageId);
+          }
         });
-        if (!client || workGen !== gen) return;
-        for (const box of boxes.messageBoxes ?? []) {
-          const mid = String(box.id ?? "");
-          storeBoxCursor(mid, box.lastDeliveredMessageId);
-        }
         cursor = boxCursor.get(c.mid);
       }
       if (!cursor) return;
@@ -1444,10 +1560,9 @@ async function hydratePreviews(chats: ChatRow[]) {
       if (workGen !== gen || !stdoutAlive) return;
       const preview = previewLine(summary);
       c.preview = preview;
-      if (chatCache) {
-        const row = chatCache.chats.find((x) => x.mid === c.mid);
-        if (row) row.preview = preview;
-      }
+      const row = chatRowByMid.get(c.mid);
+      if (row) row.preview = preview;
+      changed = true;
       emitEvent("chat_preview", {
         mid: c.mid,
         preview,
@@ -1466,7 +1581,7 @@ async function hydratePreviews(chats: ChatRow[]) {
     }
   });
 
-  if (chatCache) {
+  if (changed && chatCache) {
     try {
       await saveChatCache(chatCache);
     } catch (error) {
@@ -1536,17 +1651,21 @@ async function doListFriends(id: number | string | null, force = false) {
 
 async function hydrateAvatars(chats: ChatRow[]) {
   const need = chats.filter((c) => c.picturePath && !c.avatarPath);
+  if (!need.length) return;
+  let changed = false;
+  const chatRowByMid = new Map<string, ChatRow>(
+    (chatCache?.chats ?? []).map((r) => [r.mid, r]),
+  );
   await mapPool(need, AVATAR_CONCURRENCY, async (c) => {
     const path = await avatarPathFor(c.mid, c.picturePath);
     if (!path) return;
     c.avatarPath = path;
-    if (chatCache) {
-      const row = chatCache.chats.find((x) => x.mid === c.mid);
-      if (row) row.avatarPath = path;
-    }
+    const row = chatRowByMid.get(c.mid);
+    if (row) row.avatarPath = path;
+    changed = true;
     emitEvent("avatar_ready", { mid: c.mid, avatarPath: path });
   });
-  if (chatCache) {
+  if (changed && chatCache) {
     try {
       await saveChatCache(chatCache);
     } catch (error) {
@@ -2223,6 +2342,10 @@ async function handle(req: Json) {
         chatCache = null;
         senderPictureCache.clear();
         msgCache.clear();
+        contactIndex.clear();
+        boxCursor.clear();
+        mediaEpoch.clear();
+        rawMessageBatchCache.clear();
         await commands.clearHistory();
         ok(id, {});
         break;
@@ -2234,11 +2357,12 @@ async function handle(req: Json) {
   }
 }
 
-await stickers.loadIndex();
-await loadDiskContacts();
-
-const bootAuth = await loadAuth();
-const bootDevice = await loadAuthDevice();
+const [, bootAuth, bootDevice] = await Promise.all([
+  loadDiskContacts(),
+  loadAuth(),
+  loadAuthDevice(),
+]);
+void stickers.loadIndex();
 const needsAndroidRelogin = !!bootAuth && bootDevice === "DESKTOPWIN";
 
 emitEvent("ready", {
@@ -2247,6 +2371,55 @@ emitEvent("ready", {
   hasAuth: !!bootAuth && !needsAndroidRelogin,
   device: needsAndroidRelogin ? "" : bootDevice,
 });
+
+async function pruneExpiredDiskCache() {
+  try {
+    const pol = await refreshCachePolicy();
+    if (pol.diskMsg >= FOREVER_MS && pol.diskChat >= FOREVER_MS) return;
+    const now = Date.now();
+    const pruneDir = async (
+      dir: string,
+      maxAgeMs: number,
+      filter?: (name: string) => boolean,
+    ) => {
+      if (maxAgeMs <= 0 || maxAgeMs >= FOREVER_MS) return;
+      const toRemove: string[] = [];
+      try {
+        for await (const entry of Deno.readDir(dir)) {
+          if (!entry.isFile) continue;
+          if (filter && !filter(entry.name)) continue;
+          const p = join(dir, entry.name);
+          try {
+            const st = await Deno.stat(p);
+            const mtime = Number(st.mtime?.getTime?.() ?? 0);
+            if (mtime > 0 && now - mtime > maxAgeMs) {
+              toRemove.push(p);
+            }
+          } catch { /* ignore */ }
+        }
+      } catch { /* ignore */ }
+      await mapPool(toRemove, 8, async (p) => {
+        try {
+          await Deno.remove(p);
+        } catch { /* ignore */ }
+      });
+    };
+    await Promise.all([
+      pruneDir(msgDiskDir, pol.diskMsg),
+      pruneDir(mediaDir, pol.diskMsg),
+      pruneDir(avatarDir, pol.diskChat),
+      pol.animMiss > 0
+        ? pruneDir(stickerDir, pol.animMiss, (n) => n.endsWith(".anim.miss"))
+        : Promise.resolve(),
+    ]);
+  } catch (e) {
+    console.error("[cache-prune]", e);
+  }
+}
+const pruneTimer = setTimeout(() => {
+  void pruneExpiredDiskCache();
+}, 30_000);
+Deno.unrefTimer?.(pruneTimer);
 
 async function runBootRestore(
   bootAuth: string,
@@ -2258,7 +2431,7 @@ async function runBootRestore(
   const result = await restoreSessionWithRetry({
     signal: controller.signal,
     attempt: async () => {
-      const storage = new FileStorage(storagePath);
+      const storage = new CachedFileStorage(storagePath);
       const next = await loginWithAuthToken(bootAuth, {
         device,
         version: LINE_VERSION,
@@ -2286,7 +2459,9 @@ async function runBootRestore(
       if (controller.signal.aborted) return;
       authDead = false;
       activateClient(result.value.client, device);
-      await saveAuth(result.value.client.authToken, device);
+      if (result.value.client.authToken !== bootAuth) {
+        await saveAuth(result.value.client.authToken, device);
+      }
       if (controller.signal.aborted || client !== result.value.client) return;
       patchE2eeGuards();
       listener.start();

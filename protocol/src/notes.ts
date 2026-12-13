@@ -643,6 +643,7 @@ export class NotesService {
   private token: Promise<string> | null = null;
   private otoMap = new Map<string, string>();
   private otoSynced = false;
+  private otoSyncedAt = 0;
   private otoSyncInFlight: Promise<void> | null = null;
 
   constructor(private base: NoteBase) {}
@@ -757,6 +758,7 @@ export class NotesService {
         }
       }
       this.otoSynced = true;
+      this.otoSyncedAt = Date.now();
     })();
     this.otoSyncInFlight = run;
     try {
@@ -776,9 +778,10 @@ export class NotesService {
     if (validated.kind === "group") {
       return { chatMid: validated.chatMid, homeId: validated.chatMid };
     }
+    const wasSynced = this.otoSynced;
     await this.syncOtoAccounts(false);
     let homeId = this.otoMap.get(validated.chatMid) ?? null;
-    if (!homeId) {
+    if (!homeId && wasSynced && Date.now() - this.otoSyncedAt > 30_000) {
       await this.syncOtoAccounts(true);
       homeId = this.otoMap.get(validated.chatMid) ?? null;
     }

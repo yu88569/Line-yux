@@ -101,23 +101,37 @@ export function createMediaCache(runtime: MediaCacheRuntime) {
     return dest;
   }
 
+  const urlInFlight = new Map<string, Promise<string | null>>();
+  const thumbInFlight = new Map<string, Promise<string | null>>();
+  const validAudioCache = new Map<string, { size: number; mtimeMs: number }>();
+
   async function cacheUrl(url: string, dest: string): Promise<string | null> {
     const hit = await existingImage(dest);
     if (hit) return hit;
-    try {
-      const res = await fetch(url);
-      if (!res.ok) return null;
-      const ctype = (res.headers.get("content-type") || "").toLowerCase();
-      if (
-        ctype && !ctype.includes("image") && !ctype.includes("octet-stream")
-      ) {
+    const inflight = urlInFlight.get(dest);
+    if (inflight) return await inflight;
+    const task = (async () => {
+      try {
+        const res = await fetch(url);
+        if (!res.ok) return null;
+        const ctype = (res.headers.get("content-type") || "").toLowerCase();
+        if (
+          ctype && !ctype.includes("image") && !ctype.includes("octet-stream")
+        ) {
+          return null;
+        }
+        const buf = new Uint8Array(await res.arrayBuffer());
+        return await writeImageFile(dest, buf);
+      } catch (e) {
+        console.error("[cacheUrl]", e);
         return null;
       }
-      const buf = new Uint8Array(await res.arrayBuffer());
-      return await writeImageFile(dest, buf);
-    } catch (e) {
-      console.error("[cacheUrl]", e);
-      return null;
+    })();
+    urlInFlight.set(dest, task);
+    try {
+      return await task;
+    } finally {
+      if (urlInFlight.get(dest) === task) urlInFlight.delete(dest);
     }
   }
 
@@ -145,9 +159,107 @@ export function createMediaCache(runtime: MediaCacheRuntime) {
     return join(mediaDir, `${id}.thumb.jpg`);
   }
 
+  function parseImageHeaderDimensions(
+    buf: Uint8Array,
+  ): { w: number; h: number } | null {
+    const len = buf.length;
+    if (len < 12) return null;
+    // PNG: 8-byte sig + IHDR chunk (width @ 16..20, height @ 20..24)
+    if (
+      len >= 24 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e &&
+      buf[3] === 0x47
+    ) {
+      const view = new DataView(buf.buffer, buf.byteOffset, len);
+      const w = view.getUint32(16, false);
+      const h = view.getUint32(20, false);
+      return w > 0 && h > 0 ? { w, h } : null;
+    }
+    // GIF: width @ 6..8 LE, height @ 8..10 LE
+    if (buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46) {
+      const w = buf[6] | (buf[7] << 8);
+      const h = buf[8] | (buf[9] << 8);
+      return w > 0 && h > 0 ? { w, h } : null;
+    }
+    // WEBP: RIFF....WEBP
+    if (
+      len >= 30 && buf[0] === 0x52 && buf[1] === 0x49 && buf[2] === 0x46 &&
+      buf[3] === 0x46 && buf[8] === 0x57 && buf[9] === 0x45 &&
+      buf[10] === 0x42 && buf[11] === 0x50
+    ) {
+      const chunk = String.fromCharCode(buf[12], buf[13], buf[14], buf[15]);
+      if (
+        chunk === "VP8 " && buf[23] === 0x9d && buf[24] === 0x01 &&
+        buf[25] === 0x2a
+      ) {
+        const w = (buf[26] | (buf[27] << 8)) & 0x3fff;
+        const h = (buf[28] | (buf[29] << 8)) & 0x3fff;
+        return w > 0 && h > 0 ? { w, h } : null;
+      }
+      if (chunk === "VP8L" && buf[20] === 0x2f && len >= 25) {
+        const bits = buf[21] | (buf[22] << 8) | (buf[23] << 16) |
+          (buf[24] << 24);
+        const w = (bits & 0x3fff) + 1;
+        const h = ((bits >> 14) & 0x3fff) + 1;
+        return w > 0 && h > 0 ? { w, h } : null;
+      }
+      if (chunk === "VP8X" && len >= 30) {
+        const w = 1 + (buf[24] | (buf[25] << 8) | (buf[26] << 16));
+        const h = 1 + (buf[27] | (buf[28] << 8) | (buf[29] << 16));
+        return w > 0 && h > 0 ? { w, h } : null;
+      }
+    }
+    // JPEG: scan markers for SOF0/SOF1/SOF2
+    if (buf[0] === 0xff && buf[1] === 0xd8) {
+      let i = 2;
+      while (i + 9 < len) {
+        if (buf[i] !== 0xff) {
+          i++;
+          continue;
+        }
+        while (i < len && buf[i] === 0xff) i++;
+        if (i >= len) break;
+        const marker = buf[i++];
+        if (marker === 0xd9 || marker === 0xda) break;
+        if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) continue;
+        if (i + 2 > len) break;
+        const segLen = (buf[i] << 8) | buf[i + 1];
+        if (segLen < 2) break;
+        if (
+          marker === 0xc0 || marker === 0xc1 || marker === 0xc2 ||
+          marker === 0xc3 || marker === 0xc5 || marker === 0xc6 ||
+          marker === 0xc7 || marker === 0xc9 || marker === 0xca ||
+          marker === 0xcb || marker === 0xcd || marker === 0xce ||
+          marker === 0xcf
+        ) {
+          if (i + 7 > len) break;
+          const h = (buf[i + 3] << 8) | buf[i + 4];
+          const w = (buf[i + 5] << 8) | buf[i + 6];
+          return w > 0 && h > 0 ? { w, h } : null;
+        }
+        i += segLen;
+      }
+    }
+    return null;
+  }
+
   async function imageDimensions(
     path: string,
   ): Promise<{ w: number; h: number } | null> {
+    try {
+      const file = await Deno.open(path, { read: true });
+      try {
+        const header = new Uint8Array(65536);
+        const n = await file.read(header);
+        if (n && n >= 12) {
+          const parsed = parseImageHeaderDimensions(header.subarray(0, n));
+          if (parsed) return parsed;
+        }
+      } finally {
+        file.close();
+      }
+    } catch {
+      /* fall through to ffprobe */
+    }
     try {
       const p = new Deno.Command("ffprobe", {
         args: [
@@ -221,16 +333,6 @@ export function createMediaCache(runtime: MediaCacheRuntime) {
         return p;
       }
     }
-    const bare = await existingImage(mediaDest(id));
-    if (bare && !(await isPreviewOrThumbImage(bare))) {
-      try {
-        const dest = fullDest(id, "jpg");
-        await Deno.copyFile(bare, dest);
-        return dest;
-      } catch {
-        return bare;
-      }
-    }
     return null;
   }
 
@@ -252,17 +354,36 @@ export function createMediaCache(runtime: MediaCacheRuntime) {
   }
 
   async function makeThumb(src: string, id: string): Promise<string | null> {
+    const existingTask = thumbInFlight.get(id);
+    if (existingTask) return await existingTask;
+    const task = makeThumbInner(src, id);
+    thumbInFlight.set(id, task);
+    try {
+      return await task;
+    } finally {
+      if (thumbInFlight.get(id) === task) thumbInFlight.delete(id);
+    }
+  }
+
+  async function makeThumbInner(
+    src: string,
+    id: string,
+  ): Promise<string | null> {
     const dest = thumbDest(id);
     const hit = await existingImage(dest);
-    // If we already have a full original, rebuild thumb from it (OBS preview thumbs
-    // are often cached first and would otherwise stick forever).
+    // If we have a full original written after an older OBS preview thumb, rebuild once.
     const srcIsFull = src.includes(".full.");
     if (hit && !srcIsFull) return hit;
     if (hit && srcIsFull) {
       try {
         const hs = await Deno.stat(hit);
         const ss = await Deno.stat(src);
-        if (hs.size >= ss.size || (await isPreviewOrThumbImage(hit))) {
+        const hitMtime = Number(hs.mtime?.getTime?.() ?? 0);
+        const srcMtime = Number(ss.mtime?.getTime?.() ?? 0);
+        if (
+          hs.size >= ss.size ||
+          (srcMtime > 0 && hitMtime > 0 && srcMtime > hitMtime)
+        ) {
           try {
             await Deno.remove(hit);
           } catch { /* ignore */ }
@@ -281,6 +402,9 @@ export function createMediaCache(runtime: MediaCacheRuntime) {
     } catch {
       return null;
     }
+    const tmp = `${dest}.tmp-${Date.now()}-${
+      Math.random().toString(16).slice(2)
+    }.jpg`;
     try {
       const p = new Deno.Command("ffmpeg", {
         args: [
@@ -295,14 +419,23 @@ export function createMediaCache(runtime: MediaCacheRuntime) {
           "1",
           "-q:v",
           "4",
-          dest,
+          tmp,
         ],
         stdout: "null",
         stderr: "null",
       });
       const { success } = await p.output();
-      if (success) return await existingFile(dest);
+      if (success && await existingFile(tmp)) {
+        await Deno.rename(tmp, dest);
+        return dest;
+      }
+      try {
+        await Deno.remove(tmp);
+      } catch { /* ignore */ }
     } catch (e) {
+      try {
+        await Deno.remove(tmp);
+      } catch { /* ignore */ }
       console.error("[makeThumb]", id, e);
     }
     return null;
@@ -324,17 +457,10 @@ export function createMediaCache(runtime: MediaCacheRuntime) {
       const st = await Deno.stat(path);
       // Corrupt/empty AAC shells from killed ffmpeg / failed OBS are ~44 bytes.
       if (st.size < 1024) return false;
-      const buf = new Uint8Array(16);
-      const f = await Deno.open(path, { read: true });
-      try {
-        await f.read(buf);
-      } finally {
-        f.close();
-      }
-      const head = new TextDecoder().decode(buf);
-      // Reject truncated ftyp-only shells without moov.
-      if (head.includes("ftyp") && st.size < 2048) {
-        // Still might be tiny valid; probe with ffprobe if available.
+      const mtimeMs = Number(st.mtime?.getTime?.() ?? 0);
+      const cached = validAudioCache.get(path);
+      if (cached && cached.size === st.size && cached.mtimeMs === mtimeMs) {
+        return true;
       }
       const p = new Deno.Command("ffprobe", {
         args: [
@@ -352,7 +478,11 @@ export function createMediaCache(runtime: MediaCacheRuntime) {
       const out = await p.output();
       if (!out.success) return false;
       const dur = Number(new TextDecoder().decode(out.stdout).trim());
-      return Number.isFinite(dur) && dur > 0;
+      if (Number.isFinite(dur) && dur > 0) {
+        validAudioCache.set(path, { size: st.size, mtimeMs });
+        return true;
+      }
+      return false;
     } catch {
       return false;
     }

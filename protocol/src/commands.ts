@@ -10,9 +10,8 @@ import { parseReply } from "./replies.ts";
 import { needsAlbumMetadataRefresh } from "./albums.ts";
 import type { Client, TalkMessage } from "@evex/linejs";
 import { loginWithAuthToken, loginWithQR } from "./line_login.ts";
-import { FileStorage } from "@evex/linejs/storage";
 import { join } from "@std/path";
-import { atomicWriteJson } from "./storage.ts";
+import { atomicWriteJson, CachedFileStorage } from "./storage.ts";
 import type { CachePolicy } from "./cache_policy.ts";
 import { friendName, picturePathOf } from "./contacts.ts";
 import {
@@ -66,10 +65,14 @@ export type CommandRuntime = {
   existingFile: (path: string) => Promise<string | null>;
   loadDiskContacts: () => Promise<void>;
   saveDiskContacts: () => Promise<void>;
-  refreshContactIndex: (force?: boolean) => Promise<void>;
+  refreshContactIndex: (
+    force?: boolean,
+    knownBoxUserMids?: string[],
+  ) => Promise<void>;
   hydrateAvatars: (chats: ChatRow[]) => Promise<void>;
   hydratePreviews: (chats: ChatRow[]) => Promise<void>;
   bumpMediaEpoch: (chatMid: string) => number;
+  rememberRawMessages?: (chatMid: string, messages: unknown[]) => void;
   loadDiskMessages: (chatMid: string) => Promise<Json[] | null>;
   saveDiskMessages: (chatMid: string, messages: Json[]) => Promise<void>;
   forUiMessages: (messages: Json[]) => Promise<Json[]>;
@@ -149,6 +152,28 @@ export function createCommandService(runtime: CommandRuntime) {
     fail,
   } = runtime;
 
+  async function mapBounded<T, R>(
+    items: T[],
+    concurrency: number,
+    worker: (item: T, index: number) => Promise<R>,
+  ): Promise<R[]> {
+    const out = new Array<R>(items.length);
+    let next = 0;
+    async function run() {
+      while (next < items.length) {
+        const idx = next++;
+        out[idx] = await worker(items[idx], idx);
+      }
+    }
+    await Promise.all(
+      Array.from(
+        { length: Math.min(concurrency, Math.max(items.length, 1)) },
+        () => run(),
+      ),
+    );
+    return out;
+  }
+
   async function doMarkRead(
     id: number | string | null,
     chatMid: string,
@@ -202,7 +227,7 @@ export function createCommandService(runtime: CommandRuntime) {
   async function doLoginQr(id: number | string | null) {
     runtime.cancelBootRestore?.();
     runtime.setAuthDead(false);
-    const storage = new FileStorage(storagePath);
+    const storage = new CachedFileStorage(storagePath);
     // Docs: QR defaults to ANDROIDSECONDARY for call-capable sessions.
     const device = LINE_DEVICE === "DESKTOPWIN"
       ? "ANDROIDSECONDARY"
@@ -243,7 +268,7 @@ export function createCommandService(runtime: CommandRuntime) {
           device,
           version: LINE_VERSION,
           legy: runtime.lineLegy,
-          storage: new FileStorage(storagePath),
+          storage: new CachedFileStorage(storagePath),
         },
       );
       runtime.setClient(client, device);
@@ -268,7 +293,7 @@ export function createCommandService(runtime: CommandRuntime) {
     // Already restored (e.g. boot auto-login) — just return the profile.
     if (client && runtime.isListening()) {
       try {
-        const profile = await client.getMyProfile();
+        const profile = client.base.profile ?? await client.getMyProfile();
         ok(id, {
           ...(await myProfilePayload(profile)),
           device: await loadAuthDevice(),
@@ -283,7 +308,7 @@ export function createCommandService(runtime: CommandRuntime) {
       fail(id, "no_auth_token");
       return;
     }
-    const storage = new FileStorage(storagePath);
+    const storage = new CachedFileStorage(storagePath);
     let device = await loadAuthDevice();
     // Migrate legacy DESKTOPWIN sessions — tokens are device-bound; force re-QR.
     if (device === "DESKTOPWIN") {
@@ -348,17 +373,27 @@ export function createCommandService(runtime: CommandRuntime) {
       }
 
       // Instant warm start from disk while we refresh (event, not second ok).
+      let diskChats: ChatRow[] | null = null;
       if (!force) {
-        const disk = await loadDiskChatCache();
-        if (disk?.length) {
-          emitEvent("chats", { chats: disk, count: disk.length, cached: true });
+        diskChats = await loadDiskChatCache();
+        if (diskChats?.length) {
+          emitEvent("chats", {
+            chats: diskChats,
+            count: diskChats.length,
+            cached: true,
+          });
           emitEvent("progress", { scope: "chats", state: "ready" });
         }
       }
 
       emitEvent("progress", { scope: "chats", state: "loading" });
 
+      const prevByMid = new Map<string, ChatRow>();
+      for (const row of diskChats ?? []) prevByMid.set(row.mid, row);
+      for (const row of chatCache?.chats ?? []) prevByMid.set(row.mid, row);
+
       const byMid = new Map<string, ChatRow>();
+      const boxUserMids: string[] = [];
 
       // 1) Recent boxes (cheap + ordering)
       try {
@@ -368,10 +403,9 @@ export function createCommandService(runtime: CommandRuntime) {
         for (const box of boxes.messageBoxes ?? []) {
           const mid = String(box.id ?? "");
           if (!mid) continue;
+          if (mid.startsWith("u")) boxUserMids.push(mid);
           storeBoxCursor(mid, box.lastDeliveredMessageId);
-          const prevPreview = chatCache?.chats.find((x) =>
-            x.mid === mid
-          )?.preview ?? "";
+          const prevPreview = prevByMid.get(mid)?.preview ?? "";
           byMid.set(mid, {
             mid,
             name: contactIndex.get(mid)?.name || mid,
@@ -390,86 +424,99 @@ export function createCommandService(runtime: CommandRuntime) {
         console.error("[list_chats] boxes", e);
       }
 
-      // 2) Contacts + bots/OA (getContacts mids — fetchUsers misses bots)
-      try {
-        await loadDiskContacts();
-        await refreshContactIndex();
-        for (const [mid, info] of contactIndex) {
-          const prev = byMid.get(mid);
-          if (prev) {
-            prev.name = info.name;
-            prev.kind = info.kind;
-            prev.picturePath = info.picturePath;
-            prev.muted = !!info.muted;
-            if (!prev.avatarPath) {
-              prev.avatarPath = await existingFile(
-                join(avatarDir, `${mid}.jpg`),
-              );
-            }
-          } else {
-            byMid.set(mid, {
-              mid,
-              name: info.name,
-              kind: info.kind,
-              picturePath: info.picturePath,
-              avatarPath: await existingFile(join(avatarDir, `${mid}.jpg`)),
-              lastActivity: 0,
-              unread: 0,
-              preview: "",
-              muted: !!info.muted,
-            });
-          }
-        }
-      } catch (e) {
-        console.error("[list_chats] contacts", e);
-        // fallback: friends only
+      // 2) Contacts + bots/OA & 3) Groups in parallel
+      const contactsTask = (async () => {
         try {
-          const users = await client!.fetchUsers();
-          for (const user of users) {
-            const name = friendName(user);
-            const picturePath = picturePathOf(
-              user as unknown as Record<string, unknown>,
-            );
-            contactIndex.set(user.mid, {
-              name,
-              picturePath,
-              kind: "dm",
-              muted: false,
-            });
-            const prev = byMid.get(user.mid);
+          await loadDiskContacts();
+          await refreshContactIndex(false, boxUserMids);
+          for (const [mid, info] of contactIndex) {
+            const prev = byMid.get(mid);
             if (prev) {
-              prev.name = name;
-              prev.picturePath = picturePath;
+              prev.name = info.name;
+              prev.kind = info.kind;
+              prev.picturePath = info.picturePath;
+              prev.muted = !!info.muted;
+              if (!prev.avatarPath) {
+                prev.avatarPath = await existingFile(
+                  join(avatarDir, `${mid}.jpg`),
+                );
+              }
+            } else {
+              byMid.set(mid, {
+                mid,
+                name: info.name,
+                kind: info.kind,
+                picturePath: info.picturePath,
+                avatarPath: await existingFile(join(avatarDir, `${mid}.jpg`)),
+                lastActivity: 0,
+                unread: 0,
+                preview: prevByMid.get(mid)?.preview ?? "",
+                muted: !!info.muted,
+              });
             }
           }
-        } catch (e2) {
-          console.error("[list_chats] users fallback", e2);
+        } catch (e) {
+          console.error("[list_chats] contacts", e);
+          // fallback: friends only
+          try {
+            const users = await client!.fetchUsers();
+            for (const user of users) {
+              const name = friendName(user);
+              const picturePath = picturePathOf(
+                user as unknown as Record<string, unknown>,
+              );
+              contactIndex.set(user.mid, {
+                name,
+                picturePath,
+                kind: "dm",
+                muted: false,
+              });
+              const prev = byMid.get(user.mid);
+              if (prev) {
+                prev.name = name;
+                prev.picturePath = picturePath;
+              }
+            }
+          } catch (e2) {
+            console.error("[list_chats] users fallback", e2);
+          }
         }
-      }
+      })();
 
-      // 3) Groups optional (often empty) — don't block naming
-      try {
-        const chats = await client!.fetchJoinedChats();
-        for (const chat of chats) {
+      const groupsTask = (async () => {
+        try {
+          const joined = await client!.fetchJoinedChats();
+          return joined;
+        } catch (e) {
+          console.error("[list_chats] groups", e);
+          return null;
+        }
+      })();
+
+      const [, joinedChats] = await Promise.all([contactsTask, groupsTask]);
+      if (joinedChats) {
+        let updatedGroups = false;
+        for (const chat of joinedChats) {
           const prev = byMid.get(chat.mid);
           const info = chatInfo(chat.mid, chat.raw);
           info.picturePath ??= prev?.picturePath ?? null;
           contactIndex.set(chat.mid, info);
+          updatedGroups = true;
           byMid.set(chat.mid, {
             mid: chat.mid,
             name: info.name,
             kind: info.kind,
             lastActivity: prev?.lastActivity ?? 0,
             unread: prev?.unread ?? 0,
-            preview: prev?.preview ?? "",
+            preview: prev?.preview ?? prevByMid.get(chat.mid)?.preview ?? "",
             picturePath: info.picturePath,
             avatarPath: prev?.avatarPath ?? null,
             muted: info.muted,
           });
         }
-        await saveDiskContacts();
-      } catch (e) {
-        console.error("[list_chats] groups", e);
+        if (updatedGroups) {
+          await saveDiskContacts();
+        }
       }
 
       const chats = [...byMid.values()].sort((a, b) => {
@@ -612,11 +659,12 @@ export function createCommandService(runtime: CommandRuntime) {
           cached.messages.every((message) => Array.isArray(message.reactions))
         ) {
           const ui = await forUiMessages(cached.messages);
-          hydrateMedia(cached.messages, chatMid);
+          hydrateMedia(ui, chatMid);
           return { messages: ui, cached: true };
         }
 
-        // Warm from disk immediately
+        // Warm from disk immediately (emit once; skip duplicate stale memory emit)
+        let emittedWarm = false;
         if (!force) {
           const disk = await loadDiskMessages(chatMid);
           if (disk?.length) {
@@ -625,9 +673,10 @@ export function createCommandService(runtime: CommandRuntime) {
               mergeHistory(history.get(chatMid) ?? [], disk),
             );
             msgCache.set(chatMid, { at: Date.now(), messages: disk });
+            const uiDisk = await forUiMessages(disk);
             emitEvent("messages", {
               chatMid,
-              messages: await forUiMessages(disk),
+              messages: uiDisk,
               cached: true,
             });
             progress({
@@ -635,15 +684,16 @@ export function createCommandService(runtime: CommandRuntime) {
               chatMid,
               state: "ready",
             });
-            hydrateMedia(disk, chatMid);
-            // still refresh below unless memory-fresh
+            hydrateMedia(uiDisk, chatMid);
+            emittedWarm = true;
           }
         }
 
-        if (!force && cached?.messages?.length) {
+        if (!force && !emittedWarm && cached?.messages?.length) {
+          const uiCached = await forUiMessages(cached.messages);
           emitEvent("messages", {
             chatMid,
-            messages: await forUiMessages(cached.messages),
+            messages: uiCached,
             cached: true,
           });
           progress({
@@ -651,6 +701,7 @@ export function createCommandService(runtime: CommandRuntime) {
             chatMid,
             state: "ready",
           });
+          hydrateMedia(uiCached, chatMid);
         }
 
         progress({ scope: "messages", chatMid, state: "loading" });
@@ -658,20 +709,23 @@ export function createCommandService(runtime: CommandRuntime) {
         try {
           let out: Json[] = [];
 
-          // Prefer message boxes for DMs/bots (fast + works). Groups try Chat helper first.
-          let usedBoxes = false;
-          try {
-            if (chatMid.startsWith("c")) {
+          // Fast 1-RPC path whenever boxCursor is known (works for DMs and groups).
+          // Fall back to Chat helper for groups only if boxCursor is absent or fails.
+          const hasGroupCursor = chatMid.startsWith("c") &&
+            boxCursor.has(chatMid);
+          let usedBoxes = !chatMid.startsWith("c") || hasGroupCursor;
+          if (!usedBoxes) {
+            try {
               const chat = await client!.getChat(chatMid);
               const messages = await chat.fetchMessages(limit);
-              for (const m of messages) {
-                out.push(await summarizeTalkMessage(m, { withMedia: false }));
-              }
-            } else {
+              out = await mapBounded(
+                messages,
+                8,
+                (m) => summarizeTalkMessage(m, { withMedia: false }),
+              );
+            } catch {
               usedBoxes = true;
             }
-          } catch {
-            usedBoxes = true;
           }
 
           if (usedBoxes || !out.length) {
@@ -687,50 +741,66 @@ export function createCommandService(runtime: CommandRuntime) {
               cursor = boxCursor.get(chatMid);
             }
             if (!cursor) {
-              msgCache.set(chatMid, { at: Date.now(), messages: [] });
-              progress({
-                scope: "messages",
-                chatMid,
-                state: "empty",
-              });
-              return { messages: [], cached: false };
-            }
-            const messages = await client!.base.talk
-              .getPreviousMessagesV2WithRequest({
-                request: {
-                  messageBoxId: chatMid,
-                  endMessageId: {
-                    messageId: cursor.messageId,
-                    deliveredTime: cursor.deliveredTime,
-                  },
-                  messagesCount: limit,
-                },
-              });
-            out = [];
-            for (const raw of messages) {
-              try {
-                const meta =
-                  (raw as { contentMetadata?: Record<string, string> })
-                    .contentMetadata;
-                if (meta?.BOT_CHECK || meta?.BOT_ORIGIN) {
-                  const from = String(
-                    (raw as { from?: string }).from ?? chatMid,
+              if (chatMid.startsWith("c")) {
+                try {
+                  const chat = await client!.getChat(chatMid);
+                  const messages = await chat.fetchMessages(limit);
+                  out = await mapBounded(
+                    messages,
+                    8,
+                    (m) => summarizeTalkMessage(m, { withMedia: false }),
                   );
-                  const cur = contactIndex.get(from);
-                  if (cur) cur.kind = "bot";
-                  else if (from === chatMid && from.startsWith("u")) {
-                    contactIndex.set(from, {
-                      name: from,
-                      picturePath: null,
-                      kind: "bot",
-                      muted: false,
-                    });
-                  }
-                }
-                out.push(await summarizeRawMessage(raw, { withMedia: false }));
-              } catch (e) {
-                console.error("[fetch msg skip]", e);
+                } catch { /* fall through to empty */ }
               }
+              if (!out.length) {
+                msgCache.set(chatMid, { at: Date.now(), messages: [] });
+                progress({
+                  scope: "messages",
+                  chatMid,
+                  state: "empty",
+                });
+                return { messages: [], cached: false };
+              }
+            } else {
+              const messages = await client!.base.talk
+                .getPreviousMessagesV2WithRequest({
+                  request: {
+                    messageBoxId: chatMid,
+                    endMessageId: {
+                      messageId: cursor.messageId,
+                      deliveredTime: cursor.deliveredTime,
+                    },
+                    messagesCount: limit,
+                  },
+                });
+              runtime.rememberRawMessages?.(chatMid, messages);
+              const summarized = await mapBounded(messages, 8, async (raw) => {
+                try {
+                  const meta =
+                    (raw as { contentMetadata?: Record<string, string> })
+                      .contentMetadata;
+                  if (meta?.BOT_CHECK || meta?.BOT_ORIGIN) {
+                    const from = String(
+                      (raw as { from?: string }).from ?? chatMid,
+                    );
+                    const cur = contactIndex.get(from);
+                    if (cur) cur.kind = "bot";
+                    else if (from === chatMid && from.startsWith("u")) {
+                      contactIndex.set(from, {
+                        name: from,
+                        picturePath: null,
+                        kind: "bot",
+                        muted: false,
+                      });
+                    }
+                  }
+                  return await summarizeRawMessage(raw, { withMedia: false });
+                } catch (e) {
+                  console.error("[fetch msg skip]", e);
+                  return null;
+                }
+              });
+              out = summarized.filter((m): m is Json => m !== null);
             }
           }
 
@@ -763,7 +833,7 @@ export function createCommandService(runtime: CommandRuntime) {
             state: out.length ? "ready" : "empty",
           });
 
-          hydrateMedia(out, chatMid);
+          hydrateMedia(messages, chatMid);
           return { messages, cached: false };
         } catch (e) {
           progress({
@@ -816,23 +886,28 @@ export function createCommandService(runtime: CommandRuntime) {
           messagesCount: 41,
         },
       });
+      runtime.rememberRawMessages?.(chatMid, raw);
       const next = raw.length ? historyCursor(raw[raw.length - 1]) : null;
-      const page: Json[] = [];
-      for (const message of raw) {
-        if (String(message.id) === before.messageId) continue;
-        page.push(await summarizeRawMessage(message, { withMedia: false }));
-      }
+      const filtered = raw.filter((message) =>
+        String(message.id) !== before.messageId
+      );
+      const page = await mapBounded(
+        filtered,
+        8,
+        (message) => summarizeRawMessage(message, { withMedia: false }),
+      );
       if (runtime.getClient() !== client || requestEpoch !== historyEpoch) {
         throw new Error("session_changed");
       }
       await commitHistory(chatMid, page, client, requestEpoch);
+      const uiPage = await forUiMessages(page);
       ok(id, {
-        messages: await forUiMessages(page),
+        messages: uiPage,
         before: next,
         hasMore: raw.length >= 41 && next !== null &&
           next.messageId !== before.messageId,
       });
-      hydrateMedia(page, chatMid);
+      hydrateMedia(uiPage, chatMid);
     } catch (error) {
       fail(id, error instanceof Error ? error.message : String(error));
     }
@@ -879,7 +954,6 @@ export function createCommandService(runtime: CommandRuntime) {
     }
 
     msgCache.delete(chatMid);
-    runtime.setChatCache(null);
     const message = {
       ...sentMessagePayload(sent, chatMid, text),
       ...(reply ? { reply } : {}),
@@ -925,7 +999,6 @@ export function createCommandService(runtime: CommandRuntime) {
         locationMetadataVersion: LOCATION_METADATA_VERSION,
       };
       msgCache.delete(chatMid);
-      runtime.setChatCache(null);
       touchChatPreviewFromMessage(message);
       ok(id, { message });
     } catch (e) {

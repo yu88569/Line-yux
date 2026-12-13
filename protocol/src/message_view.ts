@@ -22,6 +22,7 @@ export type MessageViewRuntime = {
   thumbDest: (id: string) => string;
   isValidAudioFile: (path: string | null) => Promise<boolean>;
   uiMediaPath: (id: string, path: string) => Promise<string | null>;
+  isStickerAnimMissing?: (stickerId: string) => Promise<boolean>;
   stickerDir: string;
 };
 
@@ -34,6 +35,7 @@ export function createMessageView(runtime: MessageViewRuntime) {
     thumbDest,
     isValidAudioFile,
     uiMediaPath,
+    isStickerAnimMissing = () => Promise.resolve(false),
     stickerDir,
   } = runtime;
 
@@ -185,19 +187,29 @@ export function createMessageView(runtime: MessageViewRuntime) {
             imagePath = anim;
             needsMedia = false;
           } else if (st) {
-            // Show static now; hydrate may upgrade to APNG.
             imagePath = st;
-            needsMedia = true;
+            needsMedia = !(await isStickerAnimMissing(stkId));
           }
         }
-      } else if (ct === "IMAGE" || ct === "VIDEO") {
-        const cached = await existingImage(thumbDest(id)) ||
-          await existingFullImage(id) ||
-          await existingImage(mediaDest(id)) ||
-          await existingImage(mediaDest(id, "png"));
-        if (cached) {
-          imagePath = (await uiMediaPath(id, cached)) || cached;
+      } else if (ct === "VIDEO") {
+        const thumb = await existingImage(thumbDest(id));
+        if (thumb) {
+          imagePath = thumb;
           needsMedia = false;
+        }
+      } else if (ct === "IMAGE") {
+        const thumb = await existingImage(thumbDest(id));
+        if (thumb) {
+          imagePath = thumb;
+          needsMedia = false;
+        } else {
+          const cached = await existingFullImage(id) ||
+            await existingImage(mediaDest(id)) ||
+            await existingImage(mediaDest(id, "png"));
+          if (cached) {
+            imagePath = (await uiMediaPath(id, cached)) || cached;
+            needsMedia = false;
+          }
         }
       } else if (ct === "AUDIO") {
         audioPath = null;

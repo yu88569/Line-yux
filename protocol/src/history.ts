@@ -23,6 +23,9 @@ export function mergeHistory(previous: Json[], incoming: Json[]): Json[] {
     for (const key of ["imagePath", "audioPath", "filePath"]) {
       if (!merged[key] && old?.[key]) merged[key] = old[key];
     }
+    if (old?.needsMedia === false && (merged.imagePath || merged.audioPath)) {
+      merged.needsMedia = false;
+    }
     messages.set(String(message.id), merged);
   }
   return [...messages.values()].sort((a, b) =>

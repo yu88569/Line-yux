@@ -43,7 +43,7 @@ export type OutgoingMediaRuntime = {
     filePath: string;
   }) => Promise<void>;
   invalidateMessages: (chatMid: string) => void;
-  invalidateChats: () => void;
+  invalidateChats?: () => void;
   sentMessagePayload: (
     sent:
       | { id?: unknown; createdTime?: unknown; contentType?: unknown }
@@ -77,7 +77,6 @@ export function createOutgoingMedia(runtime: OutgoingMediaRuntime) {
     normType,
     getCachedMessages,
     invalidateMessages,
-    invalidateChats,
     sentMessagePayload,
     touchChatPreviewFromMessage,
     emitEvent,
@@ -230,6 +229,8 @@ export function createOutgoingMedia(runtime: OutgoingMediaRuntime) {
     messageId: string,
     filePath: string,
     oType: MediaOType,
+    data?: Uint8Array,
+    existingThumbPath?: string | null,
   ): Promise<
     {
       imagePath: string | null;
@@ -238,10 +239,10 @@ export function createOutgoingMedia(runtime: OutgoingMediaRuntime) {
     }
   > {
     try {
-      const data = await Deno.readFile(filePath);
+      const bytes = data ?? await Deno.readFile(filePath);
       if (oType === "audio") {
         const dest = mediaDest(messageId, "m4a");
-        await Deno.writeFile(dest, data);
+        await Deno.writeFile(dest, bytes);
         return { imagePath: null, audioPath: dest, filePath: dest };
       }
       if (oType === "image" || oType === "gif") {
@@ -254,21 +255,37 @@ export function createOutgoingMedia(runtime: OutgoingMediaRuntime) {
           ? "webp"
           : "jpg";
         const dest = fullDest(messageId, ext);
-        await Deno.writeFile(dest, data);
+        await Deno.writeFile(dest, bytes);
         const ui = await uiMediaPath(messageId, dest);
         return { imagePath: ui || dest, audioPath: null, filePath: dest };
       }
       if (oType === "video") {
-        const thumb = await extractVideoThumb(filePath, messageId);
+        let thumb: string | null = null;
+        if (existingThumbPath) {
+          const targetThumb = thumbDest(messageId);
+          try {
+            await Deno.rename(existingThumbPath, targetThumb);
+            thumb = targetThumb;
+          } catch {
+            try {
+              await Deno.copyFile(existingThumbPath, targetThumb);
+              await Deno.remove(existingThumbPath);
+              thumb = targetThumb;
+            } catch { /* fallback to extract below */ }
+          }
+        }
+        if (!thumb) {
+          thumb = await extractVideoThumb(filePath, messageId);
+        }
         // Keep original video beside the thumb for later open/play.
         const vdest = mediaDest(messageId, "mp4");
-        await Deno.writeFile(vdest, data);
+        await Deno.writeFile(vdest, bytes);
         return { imagePath: thumb, audioPath: null, filePath: vdest };
       }
       // Generic file: keep a copy for re-open.
       const name = filePath.split("/").pop() || "file.bin";
       const dest = join(mediaDir, `${messageId}.${name}`);
-      await Deno.writeFile(dest, data);
+      await Deno.writeFile(dest, bytes);
       return { imagePath: null, audioPath: null, filePath: dest };
     } catch (e) {
       console.error("[cacheOutgoingMedia]", messageId, e);
@@ -475,6 +492,7 @@ export function createOutgoingMedia(runtime: OutgoingMediaRuntime) {
 
       report(0.08, "Preparing…");
       let preview: Blob | undefined;
+      let tempVideoThumb: string | null = null;
       if (oType === "image" || oType === "gif") {
         preview = (await makeImagePreviewBlob(filePath)) ?? undefined;
       } else if (oType === "video") {
@@ -483,6 +501,7 @@ export function createOutgoingMedia(runtime: OutgoingMediaRuntime) {
           `out-${Date.now()}`,
         );
         if (thumbPath) {
+          tempVideoThumb = thumbPath;
           preview = new Blob([await Deno.readFile(thumbPath)], {
             type: "image/jpeg",
           });
@@ -580,6 +599,11 @@ export function createOutgoingMedia(runtime: OutgoingMediaRuntime) {
             contentType: mediaContentType(oType),
           };
         } catch (e3) {
+          if (tempVideoThumb) {
+            try {
+              await Deno.remove(tempVideoThumb);
+            } catch { /* ignore */ }
+          }
           emitEvent("upload_progress", {
             chatMid,
             progress: 0,
@@ -595,11 +619,16 @@ export function createOutgoingMedia(runtime: OutgoingMediaRuntime) {
       }
 
       invalidateMessages(chatMid);
-      invalidateChats();
       const ct = mediaContentType(oType);
       const messageId = String(sent?.id ?? Date.now());
       report(0.96, "Caching…");
-      const cached = await cacheOutgoingMedia(messageId, filePath, oType);
+      const cached = await cacheOutgoingMedia(
+        messageId,
+        filePath,
+        oType,
+        data,
+        tempVideoThumb,
+      );
       const message = {
         ...sentMessagePayload(sent, chatMid, mediaPreviewText(oType, name)),
         id: messageId,
@@ -838,5 +867,6 @@ export function createOutgoingMedia(runtime: OutgoingMediaRuntime) {
     sendAudio: doSendAudio,
     downloadMedia: doDownloadMedia,
     materializeVideoPreview,
+    extractVideoThumb,
   };
 }

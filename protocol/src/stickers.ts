@@ -22,7 +22,7 @@ export type StickerRuntime = {
     text: string,
   ) => Json;
   invalidateMessages: (chatMid: string) => void;
-  invalidateChats: () => void;
+  invalidateChats?: () => void;
   touchChatPreviewFromMessage: (message: Json) => void;
   ok: (id: number | string | null, result?: unknown) => void;
   fail: (id: number | string | null, error: string) => void;
@@ -38,7 +38,6 @@ export function createStickerService(runtime: StickerRuntime) {
     existingImage,
     sentMessagePayload,
     invalidateMessages,
-    invalidateChats,
     touchChatPreviewFromMessage,
     ok,
     fail,
@@ -171,6 +170,33 @@ export function createStickerService(runtime: StickerRuntime) {
     }
   }
 
+  const packMetaCache = new Map<
+    string,
+    { name: string; version: string; stickers: StickerEntry[] }
+  >();
+
+  async function mapPool<T, R>(
+    items: T[],
+    concurrency: number,
+    worker: (item: T, i: number) => Promise<R>,
+  ): Promise<R[]> {
+    const out = new Array<R>(items.length);
+    let next = 0;
+    async function run() {
+      while (next < items.length) {
+        const i = next++;
+        out[i] = await worker(items[i], i);
+      }
+    }
+    await Promise.all(
+      Array.from(
+        { length: Math.min(concurrency, Math.max(items.length, 1)) },
+        () => run(),
+      ),
+    );
+    return out;
+  }
+
   async function stickersForOwnedPackage(
     pkg: OwnedPackage,
     limit = 40,
@@ -179,6 +205,13 @@ export function createStickerService(runtime: StickerRuntime) {
     version: string;
     stickers: StickerEntry[];
   }> {
+    const lang = (Deno.env.get("LINE_GTK_LANG") || "th").toLowerCase();
+    const preferEn = lang === "en" || lang === "eng";
+    const cacheKey = `${pkg.id}:${pkg.version}:${limit}:${
+      preferEn ? "en" : "th"
+    }`;
+    const cached = packMetaCache.get(cacheKey);
+    if (cached) return cached;
     try {
       const url =
         `https://stickershop.line-scdn.net/stickershop/v1/product/${pkg.id}/android/productInfo.meta`;
@@ -191,8 +224,6 @@ export function createStickerService(runtime: StickerRuntime) {
         title?: Record<string, string> | string;
         version?: number | string;
       };
-      const lang = (Deno.env.get("LINE_GTK_LANG") || "th").toLowerCase();
-      const preferEn = lang === "en" || lang === "eng";
       let name = pkg.name || pkg.id;
       if (typeof meta.title === "string" && meta.title.trim()) {
         name = meta.title.trim();
@@ -216,7 +247,11 @@ export function createStickerService(runtime: StickerRuntime) {
           at: 0,
         }))
         .filter((s) => s.stickerId);
-      return { name, version, stickers };
+      const result = { name, version, stickers };
+      if (stickers.length > 0) {
+        packMetaCache.set(cacheKey, result);
+      }
+      return result;
     } catch (e) {
       console.error("[sticker pack meta]", pkg.id, e);
       return { name: pkg.name || pkg.id, version: pkg.version, stickers: [] };
@@ -240,6 +275,18 @@ export function createStickerService(runtime: StickerRuntime) {
       if (path) return path;
     }
     return null;
+  }
+
+  async function isAnimationMissing(stickerId: string): Promise<boolean> {
+    const missDest = join(stickerDir, `${stickerId}.anim.miss`);
+    try {
+      const st = await Deno.stat(missDest);
+      const missTtl = cachePolicy().animMiss;
+      const age = Date.now() - Number(st.mtime?.getTime?.() ?? 0);
+      return missTtl === 0 || age < missTtl;
+    } catch {
+      return false;
+    }
   }
 
   async function ensureStickerAnimation(
@@ -322,15 +369,12 @@ export function createStickerService(runtime: StickerRuntime) {
     const packs: Json[] = [];
 
     if (recentEntries.length) {
-      const stickers: Json[] = [];
-      for (const s of recentEntries) {
-        stickers.push({
-          stickerId: s.stickerId,
-          packageId: s.packageId,
-          version: s.version ?? null,
-          imagePath: await ensureStickerStatic(s.stickerId),
-        });
-      }
+      const stickers = await mapPool(recentEntries, 6, async (s) => ({
+        stickerId: s.stickerId,
+        packageId: s.packageId,
+        version: s.version ?? null,
+        imagePath: await ensureStickerStatic(s.stickerId),
+      }));
       packs.push({
         id: "__recent__",
         name: "Recent",
@@ -341,43 +385,49 @@ export function createStickerService(runtime: StickerRuntime) {
       });
     }
 
-    // Owned packs with full grids + pack icons.
-    for (const pkg of ownedPkgs.slice(0, 12)) {
-      const detail = await stickersForOwnedPackage(pkg, 48);
-      if (!detail.stickers.length) continue;
-      const stickers: Json[] = [];
-      for (const s of detail.stickers) {
-        stickers.push({
-          stickerId: s.stickerId,
-          packageId: s.packageId,
-          version: s.version ?? detail.version,
-          imagePath: await ensureStickerStatic(s.stickerId),
-        });
-      }
-      let iconPath = await ensurePackIcon(pkg.id);
-      if (!iconPath) {
-        const first = stickers[0]?.imagePath;
-        iconPath = typeof first === "string" && first ? first : null;
-      }
-      packs.push({
-        id: pkg.id,
-        name: detail.name || pkg.name || pkg.id,
-        version: detail.version,
-        iconPath,
-        recent: false,
-        stickers,
-      });
+    // Owned packs with full grids + pack icons (fetched with bounded concurrency).
+    const topPkgs = ownedPkgs.slice(0, 12);
+    const details = await mapPool(
+      topPkgs,
+      6,
+      (pkg) => stickersForOwnedPackage(pkg, 48),
+    );
+    const builtPacks = await mapPool(
+      topPkgs.map((pkg, idx) => ({ pkg, detail: details[idx] })),
+      3,
+      async ({ pkg, detail }) => {
+        if (!detail.stickers.length) return null;
+        const [stickers, rawIcon] = await Promise.all([
+          mapPool(detail.stickers, 6, async (s) => ({
+            stickerId: s.stickerId,
+            packageId: s.packageId,
+            version: s.version ?? detail.version,
+            imagePath: await ensureStickerStatic(s.stickerId),
+          })),
+          ensurePackIcon(pkg.id),
+        ]);
+        let iconPath = rawIcon;
+        if (!iconPath) {
+          const first = stickers[0]?.imagePath;
+          iconPath = typeof first === "string" && first ? first : null;
+        }
+        return {
+          id: pkg.id,
+          name: detail.name || pkg.name || pkg.id,
+          version: detail.version,
+          iconPath,
+          recent: false,
+          stickers,
+        };
+      },
+    );
+    for (const pack of builtPacks) {
+      if (pack) packs.push(pack);
     }
 
     ok(id, {
       packs,
-      // Keep flat list for older UI paths (unused once chooser migrates).
-      stickers: packs.flatMap((p) =>
-        ((p.stickers as Json[]) ?? []).map((s) => ({
-          ...s,
-          recent: p.id === "__recent__",
-        }))
-      ),
+      stickers: [],
       ownedPackages: ownedPkgs.length,
     });
   }
@@ -452,7 +502,6 @@ export function createStickerService(runtime: StickerRuntime) {
     rememberSticker(stickerId, packageId, stkVer);
     const imagePath = await ensureStickerImage(stickerId);
     invalidateMessages(chatMid);
-    invalidateChats();
     const message = {
       ...sentMessagePayload(sent, chatMid, "[Sticker]"),
       contentType: "STICKER",
@@ -471,6 +520,7 @@ export function createStickerService(runtime: StickerRuntime) {
     remember: rememberSticker,
     forget: forgetSticker,
     ensureAnimation: ensureStickerAnimation,
+    isAnimationMissing,
     ensureStatic: ensureStickerStatic,
     ensureImage: ensureStickerImage,
     animationUrl: (stickerId: string) => stickerAnimationUrls(stickerId)[0],
@@ -478,6 +528,7 @@ export function createStickerService(runtime: StickerRuntime) {
     send: doSendSticker,
     resetOwnedCache: () => {
       ownedPackagesCache = null;
+      packMetaCache.clear();
     },
   };
 }
