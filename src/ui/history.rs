@@ -83,6 +83,16 @@ impl ChatHistory {
             }
         }
     }
+
+    pub(super) fn remove_pending_placeholder(&mut self, placeholder_id: &str) {
+        let Some(idx) = self.index.remove(placeholder_id) else {
+            return;
+        };
+        self.messages.remove(idx);
+        for (offset, message) in self.messages[idx..].iter().enumerate() {
+            *self.index.get_mut(&message.id).expect("indexed message") = idx + offset;
+        }
+    }
 }
 
 pub(super) fn observe(state: &AppState, message: &MessageInfo) {
@@ -379,5 +389,30 @@ mod tests {
         h.observe_message(&updated);
         assert_eq!(h.messages.len(), 3);
         assert_eq!(h.messages[0].text, "edited");
+    }
+
+    #[test]
+    fn removing_pending_placeholder_preserves_later_message_updates() {
+        let mut h = ChatHistory::default();
+        h.observe_message(&msg("100", "1000"));
+        let mut pending = msg("pending-1", "1500");
+        pending.history_cursor = None;
+        h.observe_message(&pending);
+        h.observe_message(&msg("200", "2000"));
+        h.observe_message(&msg("300", "3000"));
+
+        h.remove_pending_placeholder("pending-1");
+        h.remove_pending_placeholder("pending-1");
+        let mut updated = msg("300", "3000");
+        updated.text = "edited".into();
+        h.observe_message(&updated);
+        h.observe_message(&msg("200", "2000"));
+        h.observe_message(&pending);
+
+        assert_eq!(
+            h.messages.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            ["100", "200", "300", "pending-1"]
+        );
+        assert_eq!(h.messages[2].text, "edited");
     }
 }

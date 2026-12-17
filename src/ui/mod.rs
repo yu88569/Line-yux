@@ -1177,8 +1177,7 @@ fn remove_pending_placeholder(state: &AppState, placeholder_id: &str) {
     state
         .history
         .borrow_mut()
-        .messages
-        .retain(|m| m.id != placeholder_id);
+        .remove_pending_placeholder(placeholder_id);
     if let Some(row) = state.pending_rows.borrow_mut().remove(placeholder_id) {
         state.message_list.remove(&row);
     }
