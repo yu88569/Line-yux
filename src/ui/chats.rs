@@ -299,6 +299,10 @@ pub(super) fn promote_chat_to_top(state: &AppState, mid: &str) {
     if let Some(row) = state.chat_list.row_at_index(pos as i32) {
         state.chat_list.remove(&row);
         state.chat_list.insert(&row, target as i32);
+        if !row.is_visible() {
+            // GTK skips layout for hidden rows, leaving stale coordinates in row_at_y.
+            state.chat_list.queue_allocate();
+        }
         if state.config.borrow().animations {
             row.add_css_class("line-chat-bump");
             let row_c = row.clone();

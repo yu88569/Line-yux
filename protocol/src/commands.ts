@@ -639,6 +639,8 @@ export function createCommandService(runtime: CommandRuntime) {
     scopeHistory(client);
     const requestEpoch = historyEpoch;
     await refreshCachePolicy();
+    const latestForUi = (messages: Json[]) =>
+      forUiMessages(messages.slice(-limit));
     const progress = (payload: Json) => {
       if (!background) emitEvent("progress", payload);
     };
@@ -658,50 +660,25 @@ export function createCommandService(runtime: CommandRuntime) {
           !needsLocationMetadataRefresh(cached.messages) &&
           cached.messages.every((message) => Array.isArray(message.reactions))
         ) {
-          const ui = await forUiMessages(cached.messages);
+          const ui = await latestForUi(cached.messages);
           hydrateMedia(ui, chatMid);
           return { messages: ui, cached: true };
         }
 
-        // Warm from disk immediately (emit once; skip duplicate stale memory emit)
-        let emittedWarm = false;
         if (!force) {
           const disk = await loadDiskMessages(chatMid);
+          let warm = cached?.messages;
           if (disk?.length) {
-            history.set(
-              chatMid,
-              mergeHistory(history.get(chatMid) ?? [], disk),
-            );
-            msgCache.set(chatMid, { at: Date.now(), messages: disk });
-            const uiDisk = await forUiMessages(disk);
-            emitEvent("messages", {
-              chatMid,
-              messages: uiDisk,
-              cached: true,
-            });
-            progress({
-              scope: "messages",
-              chatMid,
-              state: "ready",
-            });
-            hydrateMedia(uiDisk, chatMid);
-            emittedWarm = true;
+            warm = mergeHistory(history.get(chatMid) ?? [], disk);
+            history.set(chatMid, warm);
+            msgCache.set(chatMid, { at: Date.now(), messages: warm });
           }
-        }
-
-        if (!force && !emittedWarm && cached?.messages?.length) {
-          const uiCached = await forUiMessages(cached.messages);
-          emitEvent("messages", {
-            chatMid,
-            messages: uiCached,
-            cached: true,
-          });
-          progress({
-            scope: "messages",
-            chatMid,
-            state: "ready",
-          });
-          hydrateMedia(uiCached, chatMid);
+          if (warm?.length) {
+            const ui = await latestForUi(warm);
+            emitEvent("messages", { chatMid, messages: ui, cached: true });
+            progress({ scope: "messages", chatMid, state: "ready" });
+            hydrateMedia(ui, chatMid);
+          }
         }
 
         progress({ scope: "messages", chatMid, state: "loading" });
@@ -826,7 +803,7 @@ export function createCommandService(runtime: CommandRuntime) {
             throw new Error("session_changed");
           }
           out = await commitHistory(chatMid, out, client, requestEpoch);
-          const messages = await forUiMessages(out);
+          const messages = await latestForUi(out);
           progress({
             scope: "messages",
             chatMid,

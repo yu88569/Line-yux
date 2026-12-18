@@ -152,8 +152,8 @@ fn apply_messages_inner(state: &AppState, messages: Vec<MessageInfo>, preserve_s
 
     // Append in idle chunks so image-heavy threads don't freeze the window.
     let total = messages.len();
-    if opening_chat {
-        // Keep GTK allocating rows while the initial bottom position settles out of sight.
+    if opening_chat || !preserve_scroll {
+        // A fresh page can replace the cache after the first render has settled.
         state.message_scroll.set_opacity(0.0);
     }
     set_msg_state(state, "list", None);

@@ -537,7 +537,7 @@ pub(super) fn handle_event(state: &AppState, ev: ProtocolEvent) {
                         return;
                     }
                     match prog.as_str() {
-                        "loading" => {
+                        "loading" if !state.history.borrow().rendering => {
                             if state.message_list.first_child().is_none() {
                                 set_msg_state(state, "loading", None);
                             } else {

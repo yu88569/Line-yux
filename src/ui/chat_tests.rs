@@ -90,7 +90,7 @@ fn activate_visible_item(state: &AppState, mid: &str, item: usize) {
     assert!(popover.parent().is_none());
 }
 
-fn snapshot_fixture(state: &AppState, compact: bool) {
+fn wait_for_frame(state: &AppState) {
     let frame = Rc::new(std::cell::Cell::new(false));
     let ready = frame.clone();
     state.window.add_tick_callback(move |_, _| {
@@ -98,6 +98,10 @@ fn snapshot_fixture(state: &AppState, compact: bool) {
         glib::ControlFlow::Break
     });
     wait_for(|| frame.get());
+}
+
+fn snapshot_fixture(state: &AppState, compact: bool) {
+    wait_for_frame(state);
     let paintable = gtk::WidgetPaintable::new(Some(&state.sidebar));
     let snapshot = gtk::Snapshot::new();
     paintable.snapshot(
@@ -214,8 +218,8 @@ fn gtk_chat_switch_loading_has_static_label_without_spinner() {
     state.window.set_default_size(1000, 700);
     state.window.present();
 
-    let messages = |mid: &str| {
-        (0..60)
+    let messages = |mid: &str, start: i64| {
+        (start..start + 60)
             .map(|index| {
                 serde_json::from_value::<MessageInfo>(serde_json::json!({
                     "id": format!("{mid}-{index}"),
@@ -258,7 +262,29 @@ fn gtk_chat_switch_loading_has_static_label_without_spinner() {
                 .any(|widget| widget.has_css_class("line-message-skeleton"))
         );
 
-        apply_messages(&state, messages(mid));
+        let progress = |stage: &str| {
+            handle_event(
+                &state,
+                ProtocolEvent::Progress {
+                    scope: "messages".into(),
+                    chat_mid: Some(mid.into()),
+                    state: stage.into(),
+                    error: None,
+                },
+            );
+        };
+        handle_event(
+            &state,
+            ProtocolEvent::Messages {
+                chat_mid: mid.into(),
+                messages: messages(mid, 0),
+            },
+        );
+        progress("ready");
+        progress("loading");
+        assert_eq!(state.message_scroll.opacity(), 0.0);
+        wait_for(|| state.message_list.first_child().is_some());
+        progress("ready");
         assert_eq!(state.message_scroll.opacity(), 0.0);
         wait_for(|| !state.history.borrow().rendering);
         assert_eq!(state.message_scroll.opacity(), 0.0);
@@ -273,10 +299,16 @@ fn gtk_chat_switch_loading_has_static_label_without_spinner() {
             assert!((adj.value() - visible_position).abs() <= 1.0);
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+
+        apply_messages(&state, messages(mid, 1));
+        assert_eq!(state.message_scroll.opacity(), 0.0);
+        wait_for(|| state.message_scroll.opacity() == 1.0);
+        assert!(!state.history.borrow().rendering);
+        assert!((adj.value() - (adj.upper() - adj.page_size())).abs() <= 1.0);
     }
 
     open_chat(&state, &read_chat("u-rapid-first", 1));
-    apply_messages(&state, messages("u-rapid-first"));
+    apply_messages(&state, messages("u-rapid-first", 0));
     assert_eq!(state.message_scroll.opacity(), 0.0);
     wait_for(|| !state.history.borrow().rendering);
     assert_eq!(state.message_scroll.opacity(), 0.0);
@@ -288,7 +320,7 @@ fn gtk_chat_switch_loading_has_static_label_without_spinner() {
     );
     assert_eq!(state.message_scroll.opacity(), 1.0);
     assert!(state.message_list.rows().is_empty());
-    apply_messages(&state, messages("u-rapid-second"));
+    apply_messages(&state, messages("u-rapid-second", 0));
     assert_eq!(state.message_scroll.opacity(), 0.0);
     wait_for(|| state.message_scroll.opacity() == 1.0);
     assert!(
@@ -302,7 +334,7 @@ fn gtk_chat_switch_loading_has_static_label_without_spinner() {
     let mut unread_chat = chat("u-unread", 3);
     unread_chat.unread = 30;
     open_chat(&state, &unread_chat);
-    apply_messages(&state, messages("u-unread"));
+    apply_messages(&state, messages("u-unread", 0));
     wait_for(|| !state.history.borrow().rendering && state.message_scroll.opacity() == 1.0);
     let rows = state.message_list.rows();
     let marker = state.new_sep_row.borrow().clone().expect("unread marker");
@@ -555,6 +587,7 @@ fn gtk_menu_actions_mutate_real_state_and_show_status_icons() {
         status_icon(&state, "c-target", "view-pin-symbolic", true);
         status_icon(&state, "c-target", "notifications-disabled-symbolic", true);
         snapshot_fixture(&state, compact);
+        crate::config::flush_pending_saves();
         let restarted = AppConfig::load(&data);
         assert!(restarted.chat_pinned("c-target"));
         assert!(restarted.chat_muted("c-target", false));
@@ -615,6 +648,7 @@ fn gtk_menu_actions_mutate_real_state_and_show_status_icons() {
         set_chat_hidden(&state, "c-target", false);
         drain();
         assert!(row(&state, "c-target").is_visible());
+        crate::config::flush_pending_saves();
         assert!(!AppConfig::load(&data).chat_hidden("c-target"));
         assert!(!state.config.borrow().chat_muted("c-target", true));
         // Reopen and reverse both context actions with the target selected.
@@ -1512,7 +1546,7 @@ fn gtk_history_prepend_keeps_reading_anchor_and_live_rows() {
     *state.stick_bottom.borrow_mut() = false;
     *state.scroll_pinning.borrow_mut() = false;
     state.message_scroll.vadjustment().set_value(0.0);
-    drain();
+    wait_for_frame(&state);
     let anchor = state
         .message_list
         .rows()
@@ -1724,6 +1758,36 @@ fn gtk_chat_upsert_metadata_update_preserves_order_and_only_promotes_new_activit
     state.discord.shutdown();
     drain();
     std::fs::remove_dir_all(temp).unwrap();
+}
+
+#[test]
+#[ignore = "requires a GTK display"]
+fn gtk_filtered_sidebar_keeps_visible_rows_clickable_after_hidden_chats_move() {
+    let (temp, _, _app, state) = chat_fixture("filtered-sidebar", "dev.linegtk.FilteredSidebar");
+    state.stack.set_visible_child_name("shell");
+    let groups = ["c-one", "c-two", "c-three"];
+    let mut chats: Vec<_> = groups.iter().map(|mid| chat(mid, 200)).collect();
+    chats.extend((0..128).map(|n| chat(&format!("u-{n}"), 128 - n)));
+    apply_chats(&state, chats, true);
+    categories::select_category(&state, "groups");
+    state.window.present();
+    wait_for(|| row(&state, "c-three").height() > 0);
+    assert!(!row(&state, "u-0").is_visible());
+
+    for n in 0..128 {
+        promote_chat_to_top(&state, &format!("u-{n}"));
+    }
+    wait_for_frame(&state);
+
+    for mid in groups {
+        let target = row(&state, mid);
+        let point = target
+            .compute_point(&state.chat_list, &gtk::graphene::Point::new(12.0, 12.0))
+            .unwrap();
+        assert_eq!(state.chat_list.row_at_y(point.y() as i32), Some(target));
+    }
+    state.window.close();
+    let _ = std::fs::remove_dir_all(temp);
 }
 
 #[test]
