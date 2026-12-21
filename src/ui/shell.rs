@@ -1371,6 +1371,18 @@ pub fn load_css() {
             border-radius: 999px;
             background: alpha(@borders, 0.35);
         }
+        .line-chat-event-row {
+            margin-top: 4px;
+            margin-bottom: 4px;
+            background: transparent;
+        }
+        .line-chat-event {
+            font-size: 0.80em;
+            opacity: 0.78;
+            padding: 4px 14px;
+            border-radius: 999px;
+            background: alpha(@borders, 0.28);
+        }
         .line-new-sep-row {
             margin-top: 12px;
             margin-bottom: 8px;

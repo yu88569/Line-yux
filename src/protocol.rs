@@ -299,6 +299,27 @@ pub struct HistoryCursor {
     pub delivered_time: String,
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatEventInfo {
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub loc_key: String,
+    #[serde(default)]
+    pub actor_mid: String,
+    #[serde(default)]
+    pub actor_name: String,
+    #[serde(default)]
+    pub target_mids: Vec<String>,
+    #[serde(default)]
+    pub target_names: Vec<String>,
+    #[serde(default)]
+    pub old_name: String,
+    #[serde(default)]
+    pub new_name: String,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct MessageInfo {
     #[serde(rename = "historyCursor", default)]
@@ -307,6 +328,8 @@ pub struct MessageInfo {
     pub reactions: Vec<MessageReaction>,
     #[serde(default)]
     pub location: Option<Box<LocationInfo>>,
+    #[serde(rename = "chatEvent", default)]
+    pub chat_event: Option<Box<ChatEventInfo>>,
     #[serde(default)]
     pub reply: Option<Box<ReplyTarget>>,
     #[serde(default)]

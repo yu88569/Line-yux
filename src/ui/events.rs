@@ -225,15 +225,19 @@ pub(super) fn handle_event(state: &AppState, ev: ProtocolEvent) {
         }
         ProtocolEvent::Message(msg) => {
             let peer = msg.chat_mid().to_owned();
-            let mut preview = format!(
-                "{}: {}",
-                if msg.mine {
-                    crate::i18n::t("you")
-                } else {
-                    crate::i18n::t("they")
-                },
+            let mut preview = if msg.content_type.eq_ignore_ascii_case("CHATEVENT") {
                 preview_body_ui(&msg)
-            );
+            } else {
+                format!(
+                    "{}: {}",
+                    if msg.mine {
+                        crate::i18n::t("you")
+                    } else {
+                        crate::i18n::t("they")
+                    },
+                    preview_body_ui(&msg)
+                )
+            };
             preview = localize_preview(&preview);
 
             // New friend / first message: create the sidebar row immediately.

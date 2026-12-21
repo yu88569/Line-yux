@@ -2,6 +2,12 @@ import { historyCursor } from "./history.ts";
 import { FLEX_METADATA_VERSION } from "./message_view.ts";
 import { reactMessage, summarizeReactions } from "./reactions.ts";
 import { locationPayload } from "./locations.ts";
+import {
+  chatEventPayload,
+  formatChatEventText,
+  hydrateChatEventNames,
+  isStaleChatEventPreview,
+} from "./chat_events.ts";
 import { patchMessageDecryption } from "./message_decryption.ts";
 import { incomingReply } from "./replies.ts";
 /**
@@ -306,6 +312,7 @@ const messageView = createMessageView({
   isValidAudioFile,
   uiMediaPath,
   isStickerAnimMissing: (stickerId) => stickers.isAnimationMissing(stickerId),
+  resolveChatEventNames: (messages, th) => resolveChatEventNames(messages, th),
   stickerDir,
 });
 const { previewLang, previewLine, extractFlex, forUiMessages } = messageView;
@@ -357,6 +364,21 @@ const msgCache = new Map<string, { at: number; messages: Json[] }>();
 const inFlight = new Map<string, Promise<unknown>>();
 const contactIndex = new Map<string, ContactInfo>();
 const senderPictureCache = new Map<string, string | null>();
+const senderNameCache = new Map<string, string>();
+
+async function resolveChatEventNames(messages: Json[], th = previewLang().th) {
+  await hydrateChatEventNames(
+    messages,
+    {
+      contactIndex,
+      senderNameCache,
+      getContacts: client
+        ? (mids) => client!.base.talk.getContacts({ mids })
+        : undefined,
+    },
+    th,
+  );
+}
 const mediaEpoch = new Map<string, number>();
 type BoxCursor = {
   messageId: bigint | number;
@@ -935,7 +957,7 @@ async function refreshContactIndex(
 
 async function summarizeTalkMessage(
   tm: TalkMessage,
-  opts: { withMedia?: boolean } = {},
+  opts: { withMedia?: boolean; resolveChatEventNames?: boolean } = {},
 ): Promise<Json> {
   const withMedia = opts.withMedia === true;
   const raw = tm.raw as {
@@ -1138,13 +1160,19 @@ async function summarizeTalkMessage(
     }
   } else if (contentType === "FLEX") {
     text = text || meta.ALT_TEXT || "[Flex message]";
+  } else if (contentType === "CHATEVENT") {
+    text = "";
   } else if (!text) {
     text = contentType !== "NONE" ? `[${contentType}]` : "";
   }
 
   const flex = contentType === "FLEX" ? extractFlex(meta) : null;
+  const chatEventFields = chatEventPayload(raw, contentType);
+  if (contentType === "CHATEVENT") {
+    text = formatChatEventText(chatEventFields.chatEvent, previewLang().th);
+  }
 
-  return {
+  const summarized: Json = {
     reply: incomingReply(
       raw,
       messageChatMid({ ...raw, mine: isMineFrom(raw.from) }),
@@ -1159,6 +1187,7 @@ async function summarizeTalkMessage(
     historyCursor: historyCursor(raw),
     contentType,
     ...locationPayload(raw, contentType),
+    ...chatEventFields,
     imagePath,
     imageUrl,
     audioPath: null,
@@ -1182,11 +1211,17 @@ async function summarizeTalkMessage(
       ? true
       : false,
   };
+  if (
+    contentType === "CHATEVENT" && opts.resolveChatEventNames !== false
+  ) {
+    await resolveChatEventNames([summarized], previewLang().th);
+  }
+  return summarized;
 }
 
 async function summarizeRawMessage(
   raw: Parameters<typeof TalkMessage.fromRawTalk>[0],
-  opts?: { withMedia?: boolean },
+  opts?: { withMedia?: boolean; resolveChatEventNames?: boolean },
 ) {
   try {
     const tm = await fromRawTalkSafe(raw);
@@ -1204,9 +1239,17 @@ async function summarizeRawMessage(
       else if (contentType === "FILE") {
         text = meta.FILE_NAME || meta.FILENAME || "[File]";
       } else if (contentType === "STICKER") text = "[Sticker]";
+      else if (contentType === "CHATEVENT") text = "";
       else if (contentType !== "NONE") text = `[${contentType}]`;
     }
-    return {
+    const chatEventFields = chatEventPayload(
+      r as { contentMetadata?: Record<string, string>; from?: unknown },
+      contentType,
+    );
+    if (contentType === "CHATEVENT") {
+      text = formatChatEventText(chatEventFields.chatEvent, previewLang().th);
+    }
+    const summarized: Json = {
       reply: incomingReply(
         r,
         messageChatMid({ ...r, mine: isMineFrom(r.from) }),
@@ -1221,6 +1264,7 @@ async function summarizeRawMessage(
       historyCursor: historyCursor(r),
       contentType,
       ...locationPayload(r, contentType),
+      ...chatEventFields,
       imagePath: null,
       imageUrl: meta.PREVIEW_URL || meta.DOWNLOAD_URL || null,
       audioPath: null,
@@ -1246,6 +1290,12 @@ async function summarizeRawMessage(
       needsMedia: contentType === "IMAGE" || contentType === "VIDEO" ||
         contentType === "STICKER" || contentType === "AUDIO",
     };
+    if (
+      contentType === "CHATEVENT" && opts?.resolveChatEventNames !== false
+    ) {
+      await resolveChatEventNames([summarized], previewLang().th);
+    }
+    return summarized;
   }
 }
 
@@ -1513,7 +1563,8 @@ async function hydratePreviews(chats: ChatRow[]) {
     .filter((c) => {
       const L = previewLang();
       return c.lastActivity > 0 &&
-        (!c.preview || c.preview === "Tap to open" || c.preview === L.tap);
+        (!c.preview || c.preview === "Tap to open" || c.preview === L.tap ||
+          isStaleChatEventPreview(c.preview));
     })
     .slice(0, PREVIEW_TOP);
   if (!need.length) return;
@@ -2223,6 +2274,7 @@ async function handle(req: Json) {
           chatCache = null;
           contactIndex.clear();
           senderPictureCache.clear();
+          senderNameCache.clear();
           contactsAt = 0;
         }
         if (kind === "messages" || kind === "all") {
@@ -2341,6 +2393,7 @@ async function handle(req: Json) {
         listening = false;
         chatCache = null;
         senderPictureCache.clear();
+        senderNameCache.clear();
         msgCache.clear();
         contactIndex.clear();
         boxCursor.clear();

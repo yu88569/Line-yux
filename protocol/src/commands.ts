@@ -8,6 +8,7 @@ import {
 } from "./locations.ts";
 import { parseReply } from "./replies.ts";
 import { needsAlbumMetadataRefresh } from "./albums.ts";
+import { needsChatEventMetadataRefresh } from "./chat_events.ts";
 import type { Client, TalkMessage } from "@evex/linejs";
 import { loginWithAuthToken, loginWithQR } from "./line_login.ts";
 import { join } from "@std/path";
@@ -79,11 +80,11 @@ export type CommandRuntime = {
   hydrateMedia: (messages: Json[], chatMid: string) => Promise<void>;
   summarizeTalkMessage: (
     message: TalkMessage,
-    opts?: { withMedia?: boolean },
+    opts?: { withMedia?: boolean; resolveChatEventNames?: boolean },
   ) => Promise<Json>;
   summarizeRawMessage: (
     raw: unknown,
-    opts?: { withMedia?: boolean },
+    opts?: { withMedia?: boolean; resolveChatEventNames?: boolean },
   ) => Promise<Json>;
   saveAuth: (token: string, device?: LineDevice) => Promise<void>;
   loadAuth: () => Promise<string | null>;
@@ -658,6 +659,7 @@ export function createCommandService(runtime: CommandRuntime) {
           !needsFileMetadataRefresh(cached.messages) &&
           !needsAlbumMetadataRefresh(cached.messages) &&
           !needsLocationMetadataRefresh(cached.messages) &&
+          !needsChatEventMetadataRefresh(cached.messages) &&
           cached.messages.every((message) => Array.isArray(message.reactions))
         ) {
           const ui = await latestForUi(cached.messages);
@@ -698,7 +700,11 @@ export function createCommandService(runtime: CommandRuntime) {
               out = await mapBounded(
                 messages,
                 8,
-                (m) => summarizeTalkMessage(m, { withMedia: false }),
+                (m) =>
+                  summarizeTalkMessage(m, {
+                    withMedia: false,
+                    resolveChatEventNames: false,
+                  }),
               );
             } catch {
               usedBoxes = true;
@@ -725,7 +731,11 @@ export function createCommandService(runtime: CommandRuntime) {
                   out = await mapBounded(
                     messages,
                     8,
-                    (m) => summarizeTalkMessage(m, { withMedia: false }),
+                    (m) =>
+                      summarizeTalkMessage(m, {
+                        withMedia: false,
+                        resolveChatEventNames: false,
+                      }),
                   );
                 } catch { /* fall through to empty */ }
               }
@@ -771,7 +781,10 @@ export function createCommandService(runtime: CommandRuntime) {
                       });
                     }
                   }
-                  return await summarizeRawMessage(raw, { withMedia: false });
+                  return await summarizeRawMessage(raw, {
+                    withMedia: false,
+                    resolveChatEventNames: false,
+                  });
                 } catch (e) {
                   console.error("[fetch msg skip]", e);
                   return null;
@@ -871,7 +884,11 @@ export function createCommandService(runtime: CommandRuntime) {
       const page = await mapBounded(
         filtered,
         8,
-        (message) => summarizeRawMessage(message, { withMedia: false }),
+        (message) =>
+          summarizeRawMessage(message, {
+            withMedia: false,
+            resolveChatEventNames: false,
+          }),
       );
       if (runtime.getClient() !== client || requestEpoch !== historyEpoch) {
         throw new Error("session_changed");

@@ -1,3 +1,4 @@
+import { type ChatEventInfo, formatChatEventText } from "./chat_events.ts";
 import { parseLocation } from "./locations.ts";
 import { isMediaType } from "./messages.ts";
 import { attachmentName } from "./file_metadata.ts";
@@ -23,6 +24,7 @@ export type MessageViewRuntime = {
   isValidAudioFile: (path: string | null) => Promise<boolean>;
   uiMediaPath: (id: string, path: string) => Promise<string | null>;
   isStickerAnimMissing?: (stickerId: string) => Promise<boolean>;
+  resolveChatEventNames?: (messages: Json[], th: boolean) => Promise<void>;
   stickerDir: string;
 };
 
@@ -36,6 +38,7 @@ export function createMessageView(runtime: MessageViewRuntime) {
     isValidAudioFile,
     uiMediaPath,
     isStickerAnimMissing = () => Promise.resolve(false),
+    resolveChatEventNames,
     stickerDir,
   } = runtime;
 
@@ -55,6 +58,12 @@ export function createMessageView(runtime: MessageViewRuntime) {
       const name = attachmentName(msg.fileName);
       return name ? `${L.file}: ${name}` : L.file;
     }
+    if (ct === "CHATEVENT") {
+      return formatChatEventText(
+        msg.chatEvent as Partial<ChatEventInfo> | null | undefined,
+        L.th,
+      );
+    }
     if (ct === "FLEX") return text || L.flex;
     if (!text) return ct !== "NONE" ? ct.toLowerCase() : L.message;
     return text.length > 64 ? `${text.slice(0, 63)}…` : text;
@@ -65,6 +74,7 @@ export function createMessageView(runtime: MessageViewRuntime) {
     const th = code === "th" || code === "thai";
     return th
       ? {
+        th: true,
         you: "คุณ",
         they: "เขา",
         photo: "รูปภาพ",
@@ -78,6 +88,7 @@ export function createMessageView(runtime: MessageViewRuntime) {
         tap: "แตะเพื่อเปิด",
       }
       : {
+        th: false,
         you: "You",
         they: "They",
         photo: "Photo",
@@ -93,6 +104,9 @@ export function createMessageView(runtime: MessageViewRuntime) {
   }
 
   function previewLine(msg: Json): string {
+    if (normType(msg.contentType) === "CHATEVENT") {
+      return previewBody(msg);
+    }
     const L = previewLang();
     const who = msg.mine ? L.you : L.they;
     return `${who}: ${previewBody(msg)}`;
@@ -169,7 +183,7 @@ export function createMessageView(runtime: MessageViewRuntime) {
 
   /** Serve disk-cached stickers/thumbs immediately; only hydrate misses. */
   async function forUiMessages(messages: Json[]): Promise<Json[]> {
-    return await Promise.all(messages.map(async (m) => {
+    const out = await Promise.all(messages.map(async (m) => {
       const ct = normType(m.contentType);
       const id = String(m.id ?? "");
       let imagePath: string | null = (m.imagePath as string) || null;
@@ -229,6 +243,10 @@ export function createMessageView(runtime: MessageViewRuntime) {
 
       return { ...m, imagePath, audioPath, needsMedia };
     }));
+    if (resolveChatEventNames) {
+      await resolveChatEventNames(out, previewLang().th);
+    }
+    return out;
   }
 
   return {

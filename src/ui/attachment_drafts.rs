@@ -241,6 +241,7 @@ pub(super) fn confirm_attachments(state: &AppState, chat: &str) {
                         album: None,
                         reply: None,
                         location: None,
+                        chat_event: None,
                     },
                 );
                 show_upload_progress(state, 0.02, &crate::i18n::t("media_uploading"));

@@ -23,6 +23,18 @@ pub(super) fn message_list_fingerprint(messages: &[MessageInfo]) -> (usize, Stri
                 message.id, location.latitude, location.longitude, location.title, location.address
             ));
         }
+        if let Some(event) = &message.chat_event {
+            last.push_str(&format!(
+                "|evt:{}:{}:{}:{}:{}:{}:{}",
+                message.id,
+                event.kind,
+                event.actor_mid,
+                event.actor_name,
+                event.target_names.join(","),
+                event.old_name,
+                event.new_name
+            ));
+        }
         if let Some(reply) = &message.reply {
             last.push_str(&format!(
                 "|reply:{}:{}:{}:{}",
@@ -344,6 +356,42 @@ pub(super) fn append_message(state: &AppState, msg: &MessageInfo, live: bool) {
     let row = gtk::ListBoxRow::new();
     row.add_css_class("line-history-message");
     row.set_widget_name(&msg.id);
+
+    if msg.content_type.eq_ignore_ascii_case("CHATEVENT") {
+        row.set_selectable(false);
+        row.set_activatable(false);
+        row.add_css_class("line-chat-event-row");
+        let label = gtk::Label::builder()
+            .label(format_chat_event(msg))
+            .halign(gtk::Align::Center)
+            .justify(gtk::Justification::Center)
+            .wrap(true)
+            .wrap_mode(gtk::pango::WrapMode::WordChar)
+            .max_width_chars(52)
+            .css_classes(["line-chat-event"])
+            .build();
+        if msg.created_time > 0 {
+            label.set_tooltip_text(Some(&format_msg_time(msg.created_time)));
+        }
+        row.set_child(Some(&label));
+        record_latest_message_id(&mut state.last_message_id.borrow_mut(), &msg.id);
+        if !msg.id.is_empty() && msg.created_time > 0 {
+            state
+                .msg_created
+                .borrow_mut()
+                .insert(msg.id.clone(), msg.created_time);
+        }
+        if live && state.config.borrow().animations {
+            row.add_css_class("line-msg-enter");
+            let row_c = row.clone();
+            glib::timeout_add_local_once(std::time::Duration::from_millis(240), move || {
+                row_c.remove_css_class("line-msg-enter");
+            });
+        }
+        list.append(&row);
+        return;
+    }
+
     let outer = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
         .spacing(8)
@@ -1269,6 +1317,7 @@ pub(super) fn attach_audio_to_slot(state: &AppState, message_id: &str, path: &st
         album: None,
         reply: None,
         location: None,
+        chat_event: None,
     };
     append_voice_card(state, &bubble, &msg, true);
 }
@@ -1580,9 +1629,77 @@ pub(super) fn set_msg_state(state: &AppState, name: &str, empty_text: Option<&st
     state.msg_stack.set_visible_child_name(name);
 }
 
+pub(super) fn format_chat_event(msg: &MessageInfo) -> String {
+    if let Some(event) = msg.chat_event.as_deref() {
+        let actor = event.actor_name.trim();
+        let targets = event
+            .target_names
+            .iter()
+            .map(|n| n.trim())
+            .filter(|n| !n.is_empty())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let new_name = event.new_name.trim();
+        return match event.kind.as_str() {
+            "member_joined" => {
+                if actor.is_empty() {
+                    crate::i18n::t("chat_event_joined_unknown")
+                } else {
+                    crate::i18n::tf("chat_event_joined", &[("name", actor)])
+                }
+            }
+            "member_left" => {
+                if actor.is_empty() {
+                    crate::i18n::t("chat_event_left_unknown")
+                } else {
+                    crate::i18n::tf("chat_event_left", &[("name", actor)])
+                }
+            }
+            "member_invited" => match (!actor.is_empty(), !targets.is_empty()) {
+                (true, true) => crate::i18n::tf(
+                    "chat_event_invited",
+                    &[("actor", actor), ("targets", &targets)],
+                ),
+                (true, false) => {
+                    crate::i18n::tf("chat_event_invited_members", &[("actor", actor)])
+                }
+                (false, true) => {
+                    crate::i18n::tf("chat_event_invited_unknown", &[("targets", &targets)])
+                }
+                (false, false) => crate::i18n::t("chat_event_invited_generic"),
+            },
+            "announcement" => {
+                if actor.is_empty() {
+                    crate::i18n::t("chat_event_announcement_unknown")
+                } else {
+                    crate::i18n::tf("chat_event_announcement", &[("name", actor)])
+                }
+            }
+            "album_renamed" => match (!actor.is_empty(), !new_name.is_empty()) {
+                (true, true) => crate::i18n::tf(
+                    "chat_event_album_renamed",
+                    &[("name", actor), ("new", new_name)],
+                ),
+                (false, true) => {
+                    crate::i18n::tf("chat_event_album_renamed_unknown", &[("new", new_name)])
+                }
+                _ => crate::i18n::t("chat_event_album_renamed_generic"),
+            },
+            _ => crate::i18n::t("chat_event_generic"),
+        };
+    }
+    let text = msg.text.trim();
+    if !text.is_empty() && text != "[CHATEVENT]" {
+        text.to_string()
+    } else {
+        crate::i18n::t("chat_event_generic")
+    }
+}
+
 pub(super) fn preview_body_ui(msg: &MessageInfo) -> String {
     let ct = msg.content_type.to_ascii_uppercase();
     match ct.as_str() {
+        "CHATEVENT" => format_chat_event(msg),
         "IMAGE" => crate::i18n::t("preview_photo"),
         "VIDEO" => crate::i18n::t("preview_video"),
         "STICKER" => crate::i18n::t("preview_sticker"),
@@ -1654,6 +1771,9 @@ pub(super) fn localize_preview(preview: &str) -> String {
         ("ไม่มีข้อความล่าสุด", "no_recent"),
     ];
     if let Some((who, body)) = s.split_once(": ") {
+        if body.eq_ignore_ascii_case("[CHATEVENT]") || body.eq_ignore_ascii_case("chatevent") {
+            return crate::i18n::t("chat_event_generic");
+        }
         let mut body = body.to_string();
         for (from, key) in replacements {
             if body == from {
@@ -1662,6 +1782,9 @@ pub(super) fn localize_preview(preview: &str) -> String {
             }
         }
         return format!("{who}: {body}");
+    }
+    if s.eq_ignore_ascii_case("[CHATEVENT]") || s.eq_ignore_ascii_case("chatevent") {
+        return crate::i18n::t("chat_event_generic");
     }
     for (from, key) in replacements {
         if s == from {
@@ -1921,5 +2044,82 @@ mod thai_time_tests {
     fn displays_bangkok_time_in_24_hour_format() {
         assert_eq!(super::format_msg_time(1_704_067_200), "07:00");
         assert_eq!(super::format_msg_time(1_704_110_400_000), "19:00");
+    }
+}
+
+#[cfg(test)]
+mod chat_event_tests {
+    use super::*;
+
+    #[test]
+    fn formats_chat_events_and_localizes_stale_previews() {
+        let joined: MessageInfo = serde_json::from_value(serde_json::json!({
+            "id": "1",
+            "contentType": "CHATEVENT",
+            "chatEvent": {
+                "kind": "member_joined",
+                "locKey": "C_MJ",
+                "actorMid": "u11111111111111111111111111111111",
+                "actorName": "Alice"
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            format_chat_event(&joined),
+            crate::i18n::tf("chat_event_joined", &[("name", "Alice")])
+        );
+        assert_eq!(preview_body_ui(&joined), format_chat_event(&joined));
+
+        let left_unknown: MessageInfo = serde_json::from_value(serde_json::json!({
+            "id": "2",
+            "contentType": "CHATEVENT",
+            "chatEvent": {
+                "kind": "member_left",
+                "locKey": "C_ML",
+                "actorMid": "u22222222222222222222222222222222",
+                "actorName": ""
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            format_chat_event(&left_unknown),
+            crate::i18n::t("chat_event_left_unknown")
+        );
+
+        let invited: MessageInfo = serde_json::from_value(serde_json::json!({
+            "id": "3",
+            "contentType": "CHATEVENT",
+            "chatEvent": {
+                "kind": "member_invited",
+                "locKey": "C_GI",
+                "actorMid": "u11111111111111111111111111111111",
+                "actorName": "Alice",
+                "targetMids": ["u22222222222222222222222222222222"],
+                "targetNames": ["Bob"]
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            format_chat_event(&invited),
+            crate::i18n::tf(
+                "chat_event_invited",
+                &[("actor", "Alice"), ("targets", "Bob")]
+            )
+        );
+
+        let stale: MessageInfo = serde_json::from_value(serde_json::json!({
+            "id": "1",
+            "contentType": "CHATEVENT",
+            "text": "[CHATEVENT]"
+        }))
+        .unwrap();
+        let generic = crate::i18n::t("chat_event_generic");
+        assert_eq!(format_chat_event(&stale), generic);
+        assert_eq!(localize_preview("They: [CHATEVENT]"), generic);
+        assert_eq!(localize_preview("เขา: [CHATEVENT]"), generic);
+        assert_ne!(
+            message_list_fingerprint(&[stale]),
+            message_list_fingerprint(&[joined])
+        );
     }
 }

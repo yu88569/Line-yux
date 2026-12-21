@@ -1150,6 +1150,7 @@ fn send_current(state: &AppState) {
                     album: None,
                     reply: reply.map(Box::new),
                     location: None,
+                    chat_event: None,
                 },
             );
             clear_reply(state);

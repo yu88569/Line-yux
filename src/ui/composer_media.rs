@@ -335,6 +335,7 @@ pub(super) fn send_sticker_now(
                     album: None,
                     reply: None,
                     location: None,
+                    chat_event: None,
                 },
             );
             dismiss_new_marker(state);
@@ -860,6 +861,7 @@ pub(super) fn finish_voice_record(state: &AppState, send: bool) {
                         album: None,
                         reply: None,
                         location: None,
+                        chat_event: None,
                     },
                 );
                 show_upload_progress(&state_c, 0.02, &crate::i18n::t("media_uploading"));
