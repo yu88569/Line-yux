@@ -48,6 +48,7 @@ import {
   handleContactAdded,
   handleProfileUpdate,
   isOfficialAccountContact,
+  isOfficialAccountMid,
   pruneUserContacts,
   resolveContactInfo as resolveIdentity,
   resolveSenderPicture,
@@ -335,6 +336,7 @@ const outgoingMedia = createOutgoingMedia({
   isMineFrom,
   normType,
   getCachedMessages: (chatMid) => msgCache.get(chatMid)?.messages,
+  isOfficialAccount: (chatMid) => isOfficialAccountMid(chatMid, contactIndex),
   updateDownloadedFile: async (chatMid, messageId, file) => {
     const messages = msgCache.get(chatMid)?.messages ??
       await loadDiskMessages(chatMid);

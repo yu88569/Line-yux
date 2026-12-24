@@ -59,6 +59,13 @@ export function fallbackKindForMid(mid: string): string {
   return "dm";
 }
 
+export function isOfficialAccountMid(
+  mid: string,
+  contactIndex?: ReadonlyMap<string, ContactInfo>,
+): boolean {
+  return mid.startsWith("b") || contactIndex?.get(mid)?.kind === "bot";
+}
+
 type ChatMetadata = {
   chatName?: string;
   picturePath?: string;

@@ -22,7 +22,12 @@ import {
   type ChatRow,
   type ContactInfo,
   fallbackKindForMid,
+  isOfficialAccountMid,
 } from "./chat_identity.ts";
+import {
+  formatProtocolError,
+  isE2EEUnsupportedError,
+} from "./outgoing_media.ts";
 import {
   classifyPasswordLoginFailure,
   type LineDevice,
@@ -935,16 +940,31 @@ export function createCommandService(runtime: CommandRuntime) {
       | { id?: unknown; createdTime?: unknown; contentType?: unknown }
       | null = null;
 
+    const useE2EE = !isOfficialAccountMid(chatMid, runtime.contactIndex);
     try {
       sent = await client.base.talk.sendMessage({
         to: chatMid,
         text,
-        e2ee: true,
+        e2ee: useE2EE,
         ...relation,
       }) as unknown as typeof sent;
     } catch (error) {
-      fail(id, error instanceof Error ? error.message : String(error));
-      return;
+      if (useE2EE && isE2EEUnsupportedError(error)) {
+        try {
+          sent = await client.base.talk.sendMessage({
+            to: chatMid,
+            text,
+            e2ee: false,
+            ...relation,
+          }) as unknown as typeof sent;
+        } catch (plainError) {
+          fail(id, formatProtocolError(plainError, "send_failed"));
+          return;
+        }
+      } else {
+        fail(id, formatProtocolError(error, "send_failed"));
+        return;
+      }
     }
 
     msgCache.delete(chatMid);

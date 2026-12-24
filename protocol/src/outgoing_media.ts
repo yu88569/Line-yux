@@ -29,14 +29,15 @@ export type OutgoingMediaRuntime = {
   >;
   uiMediaPath: (id: string, path: string) => Promise<string | null>;
   isPreviewOrThumbImage: (path: string) => Promise<boolean>;
-  getBoxCursor: (
+  getBoxCursor?: (
     chatMid: string,
   ) =>
     | { messageId: bigint | number; deliveredTime: bigint | number }
     | undefined;
-  isMineFrom: (from: unknown) => boolean;
+  isMineFrom?: (from: unknown) => boolean;
   normType: (value: unknown) => string;
   getCachedMessages: (chatMid: string) => Json[] | undefined;
+  isOfficialAccount?: (chatMid: string) => boolean;
   updateDownloadedFile: (chatMid: string, messageId: string, file: {
     fileName: string | null;
     fileSize: number;
@@ -58,6 +59,37 @@ export type OutgoingMediaRuntime = {
   fail: (id: number | string | null, error: string) => void;
 };
 
+export function isE2EEUnsupportedError(error: unknown): boolean {
+  if (!error || typeof error !== "object") {
+    return typeof error === "string" &&
+      /not support e2ee|e2ee_media_mid_unsupported/i.test(error);
+  }
+  const record = error as {
+    name?: unknown;
+    type?: unknown;
+    message?: unknown;
+  };
+  const fields = [record.type, record.name, record.message].filter(
+    (value): value is string => typeof value === "string",
+  );
+  return fields.some((text) =>
+    /not support e2ee|e2ee_media_mid_unsupported/i.test(text)
+  );
+}
+
+export function formatProtocolError(error: unknown, fallback: string): string {
+  if (error instanceof Error) {
+    if (
+      error.name && error.name !== "Error" &&
+      !error.message.includes(error.name)
+    ) {
+      return error.message ? `${error.name}: ${error.message}` : error.name;
+    }
+    return error.message || error.name || fallback;
+  }
+  return String(error ?? fallback);
+}
+
 export function createOutgoingMedia(runtime: OutgoingMediaRuntime) {
   const {
     mediaDir,
@@ -72,8 +104,6 @@ export function createOutgoingMedia(runtime: OutgoingMediaRuntime) {
     refetchMessageData,
     uiMediaPath,
     isPreviewOrThumbImage,
-    getBoxCursor,
-    isMineFrom,
     normType,
     getCachedMessages,
     invalidateMessages,
@@ -101,6 +131,22 @@ export function createOutgoingMedia(runtime: OutgoingMediaRuntime) {
     if (lower.endsWith(".wav")) return "audio/wav";
     if (lower.endsWith(".ogg") || lower.endsWith(".oga")) return "audio/ogg";
     if (lower.endsWith(".m4a") || lower.endsWith(".aac")) return "audio/mp4";
+    if (lower.endsWith(".xlsx")) {
+      return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+    }
+    if (lower.endsWith(".xls")) return "application/vnd.ms-excel";
+    if (lower.endsWith(".docx")) {
+      return "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+    }
+    if (lower.endsWith(".doc")) return "application/msword";
+    if (lower.endsWith(".pptx")) {
+      return "application/vnd.openxmlformats-officedocument.presentationml.presentation";
+    }
+    if (lower.endsWith(".ppt")) return "application/vnd.ms-powerpoint";
+    if (lower.endsWith(".pdf")) return "application/pdf";
+    if (lower.endsWith(".csv")) return "text/csv";
+    if (lower.endsWith(".txt")) return "text/plain";
+    if (lower.endsWith(".zip")) return "application/zip";
     if (oType === "image" || oType === "gif") return "image/jpeg";
     if (oType === "video") return "video/mp4";
     if (oType === "audio") return "audio/mp4";
@@ -140,6 +186,8 @@ export function createOutgoingMedia(runtime: OutgoingMediaRuntime) {
 
   function supportsE2EEMedia(mid: string): boolean {
     // linejs uploadMediaByE2EE only accepts user (u) and group (c) mids.
+    // Official accounts also use u-mids but do not support E2EE.
+    if (runtime.isOfficialAccount?.(mid)) return false;
     return mid.startsWith("u") || mid.startsWith("c");
   }
 
@@ -354,6 +402,13 @@ export function createOutgoingMedia(runtime: OutgoingMediaRuntime) {
     const { keyMaterial, encryptedData } = await e2ee.encryptByKeyMaterial(
       plain,
     );
+    // Negotiate and encrypt the E2EE envelope before uploading ciphertext so
+    // non-E2EE peers (e.g. Official Accounts) fail fast without wasted OBS uploads.
+    const chunks = await e2ee.encryptE2EEMessage(
+      opts.to,
+      { keyMaterial, fileName: opts.filename || `line.${ext}` },
+      contentTypeNum,
+    );
     // deno-lint-ignore no-explicit-any
     const edata = new Blob([encryptedData as any]);
     const tempId = "reqid-" + crypto.randomUUID();
@@ -364,6 +419,9 @@ export function createOutgoingMedia(runtime: OutgoingMediaRuntime) {
       obsPath: `talk/${obsNamespace}/${tempId}`,
       params,
     });
+    if (!objId) {
+      throw new Error("obs_upload_failed");
+    }
 
     if (oType === "image" || oType === "gif" || oType === "video") {
       report(0.55, "Uploading preview…");
@@ -390,11 +448,6 @@ export function createOutgoingMedia(runtime: OutgoingMediaRuntime) {
     }
 
     report(0.78, "Sending…");
-    const chunks = await e2ee.encryptE2EEMessage(
-      opts.to,
-      { keyMaterial, fileName: opts.filename || `line.${ext}` },
-      contentTypeNum,
-    );
 
     const meta: Record<string, string> = {
       SID: obsNamespace,
@@ -408,9 +461,6 @@ export function createOutgoingMedia(runtime: OutgoingMediaRuntime) {
       Number.isFinite(opts.durationMs)
     ) {
       meta.DURATION = String(Math.max(1, Math.round(opts.durationMs)));
-    }
-    if (oType === "file") {
-      meta.FILE_NAME = opts.filename;
     }
     if (oType === "image" || oType === "gif" || oType === "video") {
       meta.MEDIA_CONTENT_INFO = JSON.stringify({
@@ -508,12 +558,51 @@ export function createOutgoingMedia(runtime: OutgoingMediaRuntime) {
         }
       }
 
+      const uploadPlainMedia = async (): Promise<
+        { id?: unknown; createdTime?: unknown; contentType?: unknown }
+      > => {
+        report(0.4, "Uploading…");
+        const up = await client.base.obs.uploadObjTalk(
+          chatMid,
+          talkType,
+          blob,
+          undefined,
+          name,
+          dur,
+        );
+        report(0.85, "Finishing…");
+        const objId = typeof (up as { objId?: unknown })?.objId === "string"
+          ? (up as { objId: string }).objId.trim()
+          : "";
+        if (!objId) {
+          const headers = (up as { headers?: Headers })?.headers;
+          const obsErr = headers?.get?.("x-obs-err")?.trim();
+          throw new Error(
+            obsErr ? `obs_upload_failed: ${obsErr}` : "obs_upload_failed",
+          );
+        }
+        return {
+          id: objId,
+          createdTime: Date.now(),
+          contentType: mediaContentType(oType),
+        };
+      };
+
+      const cleanupTempThumb = async () => {
+        if (!tempVideoThumb) return;
+        try {
+          await Deno.remove(tempVideoThumb);
+        } catch { /* ignore */ }
+        tempVideoThumb = null;
+      };
+
       let sent:
         | { id?: unknown; createdTime?: unknown; contentType?: unknown }
         | null = null;
       let lastErr: unknown = null;
+      let fallbackPlain = !supportsE2EEMedia(chatMid);
 
-      if (supportsE2EEMedia(chatMid)) {
+      if (!fallbackPlain) {
         try {
           sent = await sendE2EEMedia({
             to: chatMid,
@@ -527,93 +616,54 @@ export function createOutgoingMedia(runtime: OutgoingMediaRuntime) {
         } catch (e1) {
           lastErr = e1;
           console.error("[send_media e2ee]", e1);
-          report(0.4, "Retrying upload…");
-          try {
-            sent = await client.base.obs.uploadMediaByE2EE({
-              to: chatMid,
-              oType,
-              data: blob,
-              filename: name,
-              preview,
-            }) as typeof sent;
-            report(0.9, "Finishing…");
-          } catch (e2) {
-            lastErr = e2;
-            console.error("[send_media uploadMediaByE2EE]", e2);
+          if (isE2EEUnsupportedError(e1)) {
+            fallbackPlain = true;
+          } else {
+            report(0.4, "Retrying upload…");
+            try {
+              sent = await client.base.obs.uploadMediaByE2EE({
+                to: chatMid,
+                oType,
+                data: blob,
+                filename: name,
+                preview,
+              }) as typeof sent;
+              report(0.9, "Finishing…");
+            } catch (e2) {
+              lastErr = e2;
+              console.error("[send_media uploadMediaByE2EE]", e2);
+              if (isE2EEUnsupportedError(e2)) {
+                fallbackPlain = true;
+              }
+            }
           }
         }
-        if (!sent) {
+        if (!sent && !fallbackPlain) {
+          await cleanupTempThumb();
           emitEvent("upload_progress", {
             chatMid,
             progress: 0,
             label: "",
             done: true,
           });
-          fail(
-            id,
-            lastErr instanceof Error
-              ? lastErr.message
-              : String(lastErr ?? "e2ee_media_failed"),
-          );
+          fail(id, formatProtocolError(lastErr, "e2ee_media_failed"));
           return;
         }
-      } else {
+      }
+
+      if (!sent && fallbackPlain) {
         try {
-          report(0.4, "Uploading…");
-          const up = await client.base.obs.uploadObjTalk(
-            chatMid,
-            talkType,
-            blob,
-            undefined,
-            name,
-            dur,
-          );
-          report(0.85, "Finishing…");
-          let realId: string | null = null;
-          try {
-            const recent = await client.base.talk
-              .getPreviousMessagesV2WithRequest({
-                request: {
-                  messageBoxId: chatMid,
-                  endMessageId: getBoxCursor(chatMid)
-                    ? {
-                      messageId: getBoxCursor(chatMid)!.messageId,
-                      deliveredTime: getBoxCursor(chatMid)!.deliveredTime,
-                    }
-                    : undefined,
-                  messagesCount: 20,
-                },
-              }).catch(() => [] as unknown[]);
-            const mine = (recent as Array<
-              { id?: unknown; from?: string; contentType?: unknown }
-            >)
-              .filter((m) => isMineFrom(m.from))
-              .reverse();
-            const wantCt = mediaContentType(oType);
-            const hit = mine.find((m) => normType(m.contentType) === wantCt);
-            if (hit?.id != null) realId = String(hit.id);
-          } catch { /* ignore */ }
-          sent = {
-            id: realId ?? (up as { objId?: string }).objId ?? Date.now(),
-            createdTime: Date.now(),
-            contentType: mediaContentType(oType),
-          };
+          sent = await uploadPlainMedia();
         } catch (e3) {
-          if (tempVideoThumb) {
-            try {
-              await Deno.remove(tempVideoThumb);
-            } catch { /* ignore */ }
-          }
+          console.error("[send_media uploadObjTalk]", e3);
+          await cleanupTempThumb();
           emitEvent("upload_progress", {
             chatMid,
             progress: 0,
             label: "",
             done: true,
           });
-          fail(
-            id,
-            e3 instanceof Error ? e3.message : String(e3),
-          );
+          fail(id, formatProtocolError(e3, "obs_upload_failed"));
           return;
         }
       }
