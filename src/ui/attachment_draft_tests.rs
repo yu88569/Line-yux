@@ -332,7 +332,7 @@ fn gtk_attachments_hold_remove_confirm_retry_and_chat_isolation() {
     assert!(!state.attachment_scroll.is_visible());
     assert_eq!(state.attachment_drafts.borrow()["chat-a"].len(), 2);
     assert!(send_local_image_file(&state, &image));
-    state.composer.set_text("caption");
+    set_composer_text(&state.composer, "caption");
     state.send_btn.emit_clicked();
     wait_for(|| requests(&log).len() == 4);
     let sent = requests(&log);
@@ -340,7 +340,7 @@ fn gtk_attachments_hold_remove_confirm_retry_and_chat_isolation() {
     assert_eq!(sent[2]["params"]["chatMid"], "chat-b");
     assert_eq!(sent[3]["method"], "send_message");
     assert_eq!(sent[3]["params"]["text"], "caption");
-    assert_eq!(state.composer.text(), "");
+    assert_eq!(composer_text(&state.composer), "");
     response(&state, &sent[2], true);
     *state.current_chat.borrow_mut() = Some("chat-a".into());
     refresh_attachment_drafts(&state);
@@ -465,7 +465,7 @@ fn gtk_attachments_hold_remove_confirm_retry_and_chat_isolation() {
             gdk::ContentProvider::for_value(&"ordinary text".to_value()),
             true
         ));
-        assert_eq!(state.composer.text().as_str(), "ordinary text");
+        assert_eq!(composer_text(&state.composer), "ordinary text");
         let paintable = gtk::WidgetPaintable::new(Some(&state.conversation));
         let snapshot = gtk::Snapshot::new();
         paintable.snapshot(
@@ -489,7 +489,7 @@ fn gtk_attachments_hold_remove_confirm_retry_and_chat_isolation() {
             .save_to_png("/tmp/line-gtk-chat-drop-preview.png")
             .unwrap();
 
-        state.composer.set_text("");
+        set_composer_text(&state.composer, "");
         assert_eq!(state.attachment_drafts.borrow()["drop-chat"].len(), 6);
         assert_eq!(requests(&log).len(), 6);
     }

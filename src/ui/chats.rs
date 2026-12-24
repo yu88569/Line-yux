@@ -787,7 +787,7 @@ pub(super) fn set_chat_hidden(state: &AppState, mid: &str, hidden: bool) {
         state.chat_list.unselect_all();
         state.chat_title.set_text("");
         state.chat_subtitle.set_text("");
-        state.composer.set_text("");
+        set_composer_text(&state.composer, "");
         state.media_queue.borrow_mut().clear();
         hide_upload_progress(state);
         clear_messages(state);

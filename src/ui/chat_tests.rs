@@ -366,14 +366,15 @@ fn gtk_chat_updates_preserve_typing_focus_and_draft() {
     select_sidebar_chat(&state, Some("u-selected"));
     state.window.present();
     wait_for(|| state.composer.is_mapped());
-    state.composer.set_text("draft message");
+    set_composer_text(&state.composer, "draft message");
     assert!(state.composer.grab_focus());
     drain();
-    state.composer.set_position(5);
-    assert_eq!(state.composer.position(), 5);
+    let buffer = state.composer.buffer();
+    buffer.place_cursor(&buffer.iter_at_offset(5));
+    assert_eq!(buffer.cursor_position(), 5);
     let typing_focus = gtk::prelude::GtkWindowExt::focus(&state.window)
         .expect("composer has a focused text widget");
-    assert!(typing_focus.is_ancestor(&state.composer));
+    assert!(typing_focus == state.composer || typing_focus.is_ancestor(&state.composer));
 
     let incoming: MessageInfo = serde_json::from_value(serde_json::json!({
         "id": "focus-message", "from": "u-member", "to": "c-other",
@@ -393,8 +394,8 @@ fn gtk_chat_updates_preserve_typing_focus_and_draft() {
         Some(typing_focus.clone()),
         "incoming message must preserve composer focus"
     );
-    assert_eq!(state.composer.text(), "draft message");
-    assert_eq!(state.composer.position(), 5);
+    assert_eq!(composer_text(&state.composer), "draft message");
+    assert_eq!(state.composer.buffer().cursor_position(), 5);
 
     let refreshed = state.chats.borrow().clone();
     apply_chats(&state, refreshed, true);
@@ -408,8 +409,8 @@ fn gtk_chat_updates_preserve_typing_focus_and_draft() {
         Some(typing_focus),
         "chat list refresh must preserve composer focus"
     );
-    assert_eq!(state.composer.text(), "draft message");
-    assert_eq!(state.composer.position(), 5);
+    assert_eq!(composer_text(&state.composer), "draft message");
+    assert_eq!(state.composer.buffer().cursor_position(), 5);
 
     state.window.destroy();
     state.discord.shutdown();
@@ -1146,7 +1147,7 @@ fn gtk_message_reply_right_click_and_lifecycle() {
         .emit_clicked();
     assert!(state.reply_target.borrow().is_none());
     set_reply(&state, reply_target(&state, &original));
-    state.composer.set_text("A real reply");
+    set_composer_text(&state.composer, "A real reply");
     send_current(&state);
     assert!(state.reply_target.borrow().is_none());
     wait_for(|| {
@@ -1171,7 +1172,7 @@ fn gtk_message_reply_right_click_and_lifecycle() {
             error: Some("fixture failed".into()),
         },
     );
-    assert_eq!(state.composer.text(), "A real reply");
+    assert_eq!(composer_text(&state.composer), "A real reply");
     assert_eq!(
         state.reply_target.borrow().as_ref().unwrap().id,
         original.id
@@ -2153,6 +2154,110 @@ fn gtk_chat_categories_filter_manage_persist_and_compact() {
     for name in ["hide-chat", "mute-chat", "pin-chat", "chat-categories"] {
         app.remove_action(name);
     }
+    drain();
+    std::fs::remove_dir_all(temp).unwrap();
+}
+
+#[test]
+fn composer_key_classification_distinguishes_shift_enter_from_enter() {
+    assert_eq!(
+        classify_composer_key(gdk::Key::Return, gdk::ModifierType::empty()),
+        ComposerReturnAction::Send
+    );
+    assert_eq!(
+        classify_composer_key(gdk::Key::KP_Enter, gdk::ModifierType::empty()),
+        ComposerReturnAction::Send
+    );
+    assert_eq!(
+        classify_composer_key(gdk::Key::Return, gdk::ModifierType::SHIFT_MASK),
+        ComposerReturnAction::InsertNewline
+    );
+    assert_eq!(
+        classify_composer_key(gdk::Key::KP_Enter, gdk::ModifierType::SHIFT_MASK),
+        ComposerReturnAction::InsertNewline
+    );
+    assert_eq!(
+        classify_composer_key(
+            gdk::Key::Return,
+            gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SHIFT_MASK
+        ),
+        ComposerReturnAction::Ignore
+    );
+    assert_eq!(
+        classify_composer_key(gdk::Key::a, gdk::ModifierType::SHIFT_MASK),
+        ComposerReturnAction::Ignore
+    );
+}
+
+#[test]
+#[ignore = "requires a native GTK display"]
+fn gtk_composer_shift_enter_inserts_newline_and_enter_sends() {
+    use glib::translate::IntoGlib;
+
+    let (temp, _, _app, state) = chat_fixture("composer-keys", "dev.linegtk.ComposerKeysFixture");
+    let log = temp.join("requests.jsonl");
+    std::fs::write(
+        temp.join("protocol/line-gtk-protocol"),
+        format!(
+            "#!/bin/sh\nwhile IFS= read -r line; do printf '%s\\n' \"$line\" >> '{}'; done\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    state.sidecar.restart().unwrap();
+    wire_actions(&state);
+    state.stack.set_visible_child_name("shell");
+    *state.session_ready.borrow_mut() = true;
+    *state.current_chat.borrow_mut() = Some("u11111111111111111111111111111111".into());
+    state.window.present();
+    wait_for(|| state.composer.is_mapped());
+
+    assert!(state.composer_placeholder.is_visible());
+    set_composer_text(&state.composer, "line 1");
+    drain();
+    assert!(!state.composer_placeholder.is_visible());
+    let buffer = state.composer.buffer();
+    buffer.place_cursor(&buffer.end_iter());
+
+    let dispatch_key = |key: gdk::Key, mods: gdk::ModifierType| -> bool {
+        let controllers = state.composer.observe_controllers();
+        for i in 0..controllers.n_items() {
+            if let Some(ctrl) = controllers.item(i).and_downcast::<gtk::EventControllerKey>()
+                && ctrl.propagation_phase() == gtk::PropagationPhase::Capture
+                && ctrl.emit_by_name::<bool>("key-pressed", &[&key.into_glib(), &0u32, &mods])
+            {
+                return true;
+            }
+        }
+        false
+    };
+
+    // Shift+Return inserts a newline without sending.
+    assert!(dispatch_key(gdk::Key::Return, gdk::ModifierType::SHIFT_MASK));
+    buffer.insert_at_cursor("line 2");
+    drain();
+    assert_eq!(composer_text(&state.composer), "line 1\nline 2");
+    assert!(std::fs::read_to_string(&log).unwrap_or_default().is_empty());
+
+    // Plain Return sends the multi-line message and clears the composer.
+    assert!(dispatch_key(gdk::Key::Return, gdk::ModifierType::empty()));
+    wait_for(|| {
+        std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .contains("send_message")
+    });
+    let request: serde_json::Value = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .find(|r| r["method"] == "send_message")
+        .unwrap();
+    assert_eq!(request["params"]["text"], "line 1\nline 2");
+    assert_eq!(composer_text(&state.composer), "");
+    assert!(state.composer_placeholder.is_visible());
+
+    state.window.destroy();
+    state.discord.shutdown();
     drain();
     std::fs::remove_dir_all(temp).unwrap();
 }

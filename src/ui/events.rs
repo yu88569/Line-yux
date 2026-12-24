@@ -807,11 +807,11 @@ pub(super) fn handle_event(state: &AppState, ev: ProtocolEvent) {
                 }) = pending.as_ref()
                 {
                     if state.current_chat.borrow().as_deref() == Some(chat_mid.as_str())
-                        && state.composer.text().is_empty()
+                        && composer_text(&state.composer).is_empty()
                         && state.reply_target.borrow().is_none()
                         && let Some((text, reply)) = retry
                     {
-                        state.composer.set_text(text);
+                        set_composer_text(&state.composer, text);
                         set_reply(state, reply.clone());
                     }
                     hide_upload_progress(state);

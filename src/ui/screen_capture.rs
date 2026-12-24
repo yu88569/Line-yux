@@ -358,11 +358,8 @@ mod tests {
             gtk::prelude::GtkWindowExt::focus(&state.window)
                 .is_some_and(|focus| focus == state.composer || focus.is_ancestor(&state.composer))
         });
-        let mut position = 0;
-        state
-            .composer
-            .insert_text("chat while viewing", &mut position);
-        assert_eq!(state.composer.text(), "chat while viewing");
+        state.composer.buffer().insert_at_cursor("chat while viewing");
+        assert_eq!(composer_text(&state.composer), "chat while viewing");
         assert!(viewer.is_visible());
         assert!(state.window.is_visible());
         let children = descendants(viewer.upcast_ref());

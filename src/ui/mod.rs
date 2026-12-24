@@ -182,6 +182,7 @@ fn build_state_with_config(
         reply_strip: gtk::Box::new(gtk::Orientation::Horizontal, 8),
         reply_label: gtk::Label::new(None),
         composer: shell.composer,
+        composer_placeholder: shell.composer_placeholder,
         composer_row: shell.composer_row,
         conversation: shell.conversation,
         send_btn: shell.send_btn,
@@ -1089,8 +1090,45 @@ fn wire_window_focus(state: &AppState) {
     });
 }
 
+pub(super) fn composer_text(composer: &gtk::TextView) -> String {
+    let buffer = composer.buffer();
+    let (start, end) = buffer.bounds();
+    buffer.text(&start, &end, false).to_string()
+}
+
+pub(super) fn set_composer_text(composer: &gtk::TextView, text: &str) {
+    composer.buffer().set_text(text);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ComposerReturnAction {
+    Send,
+    InsertNewline,
+    Ignore,
+}
+
+pub(super) fn classify_composer_key(
+    key: gdk::Key,
+    mods: gdk::ModifierType,
+) -> ComposerReturnAction {
+    if !matches!(key, gdk::Key::Return | gdk::Key::KP_Enter) {
+        return ComposerReturnAction::Ignore;
+    }
+    let shift = mods.contains(gdk::ModifierType::SHIFT_MASK);
+    let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
+    let alt = mods.contains(gdk::ModifierType::ALT_MASK);
+    let super_ = mods.contains(gdk::ModifierType::SUPER_MASK);
+    if shift && !ctrl && !alt && !super_ {
+        ComposerReturnAction::InsertNewline
+    } else if !shift && !ctrl && !alt && !super_ {
+        ComposerReturnAction::Send
+    } else {
+        ComposerReturnAction::Ignore
+    }
+}
+
 fn send_current(state: &AppState) {
-    let text = state.composer.text().trim().to_string();
+    let text = composer_text(&state.composer).trim().to_string();
     let Some(chat_mid) = state.current_chat.borrow().clone() else {
         toast(state, &crate::i18n::t("select_chat_first"));
         return;
@@ -1154,7 +1192,7 @@ fn send_current(state: &AppState) {
                 },
             );
             clear_reply(state);
-            state.composer.set_text("");
+            set_composer_text(&state.composer, "");
             dismiss_new_marker(state);
             pin_messages_to_latest(state);
             mark_chat_read(state, &chat_mid);
@@ -1224,8 +1262,8 @@ fn apply_ui_language(state: &AppState) {
     message_share::apply_language(state);
     state.side_title.set_text(&crate::i18n::t("chats"));
     state
-        .composer
-        .set_placeholder_text(Some(&crate::i18n::t("type_message")));
+        .composer_placeholder
+        .set_text(&crate::i18n::t("type_message"));
     if *state.composer_narrow.borrow() {
         state.send_btn.set_label("");
         state.send_btn.set_icon_name("mail-send-symbolic");
@@ -1532,7 +1570,27 @@ fn wire_drop_attachments(state: &AppState) {
 
 fn wire_actions(state: &AppState) {
     let s = state.clone();
-    state.composer.connect_activate(move |_| send_current(&s));
+    let submit = gtk::EventControllerKey::new();
+    submit.set_propagation_phase(gtk::PropagationPhase::Capture);
+    submit.connect_key_pressed(move |_, key, _, mods| {
+        match classify_composer_key(key, mods) {
+            ComposerReturnAction::Send => {
+                send_current(&s);
+                glib::Propagation::Stop
+            }
+            ComposerReturnAction::InsertNewline => {
+                if s.composer.is_editable() && s.composer.is_sensitive() {
+                    let buffer = s.composer.buffer();
+                    buffer.delete_selection(true, true);
+                    buffer.insert_interactive_at_cursor("\n", true);
+                    s.composer.scroll_mark_onscreen(&buffer.get_insert());
+                }
+                glib::Propagation::Stop
+            }
+            ComposerReturnAction::Ignore => glib::Propagation::Proceed,
+        }
+    });
+    state.composer.add_controller(submit);
 
     let s = state.clone();
     state.send_btn.connect_clicked(move |_| send_current(&s));

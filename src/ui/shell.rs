@@ -40,7 +40,8 @@ pub struct ShellWidgets {
     pub message_scroll: gtk::ScrolledWindow,
     pub attachment_strip: gtk::Box,
     pub attachment_scroll: gtk::ScrolledWindow,
-    pub composer: gtk::Entry,
+    pub composer: gtk::TextView,
+    pub composer_placeholder: gtk::Label,
     pub composer_row: gtk::Box,
     pub composer_stack: gtk::Stack,
     pub record_cancel_btn: gtk::Button,
@@ -598,47 +599,81 @@ pub fn build_shell_page() -> ShellWidgets {
     let composer_row = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
         .spacing(6)
-        .valign(gtk::Align::Center)
+        .valign(gtk::Align::End)
         .css_classes(["line-composer"])
         .build();
-    let composer = gtk::Entry::builder()
-        .placeholder_text("Type a message…")
+    let composer = gtk::TextView::builder()
+        .wrap_mode(gtk::WrapMode::WordChar)
+        .accepts_tab(false)
+        .hexpand(true)
+        .vexpand(false)
+        .css_classes(["line-composer-view"])
+        .build();
+    let composer_scroll = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .vscrollbar_policy(gtk::PolicyType::Automatic)
+        .propagate_natural_height(true)
+        .max_content_height(120)
+        .hexpand(true)
+        .child(&composer)
+        .css_classes(["line-composer-scroll"])
+        .build();
+    let composer_placeholder = gtk::Label::builder()
+        .label("Type a message…")
+        .xalign(0.0)
+        .halign(gtk::Align::Fill)
+        .valign(gtk::Align::Start)
+        .can_target(false)
+        .can_focus(false)
+        .ellipsize(gtk::pango::EllipsizeMode::End)
+        .css_classes(["dim-label", "line-composer-placeholder"])
+        .build();
+    let composer_frame = gtk::Overlay::builder()
         .hexpand(true)
         .valign(gtk::Align::Center)
         .css_classes(["line-composer-entry"])
         .build();
+    composer_frame.set_child(Some(&composer_scroll));
+    composer_frame.add_overlay(&composer_placeholder);
+    {
+        let placeholder = composer_placeholder.clone();
+        composer.buffer().connect_changed(move |buf| {
+            placeholder.set_visible(buf.char_count() == 0);
+        });
+    }
     let attach_btn = gtk::Button::builder()
         .icon_name("mail-attachment-symbolic")
         .tooltip_text("Attach file")
-        .valign(gtk::Align::Center)
+        .valign(gtk::Align::End)
         .css_classes(["flat", "circular", "line-composer-icon"])
         .build();
     let location_btn = gtk::Button::builder()
         .icon_name("mark-location-symbolic")
         .tooltip_text("Share location")
+        .valign(gtk::Align::End)
         .css_classes(["flat"])
         .build();
     let sticker_btn = gtk::Button::builder()
         .icon_name("face-smile-symbolic")
         .tooltip_text("Stickers")
-        .valign(gtk::Align::Center)
+        .valign(gtk::Align::End)
         .css_classes(["flat", "circular", "line-composer-icon"])
         .build();
     let mic_btn = gtk::Button::builder()
         .icon_name("audio-input-microphone-symbolic")
         .tooltip_text("Voice message")
-        .valign(gtk::Align::Center)
+        .valign(gtk::Align::End)
         .css_classes(["flat", "circular", "line-composer-icon"])
         .build();
     let capture_btn = gtk::Button::builder()
         .icon_name("camera-photo-symbolic")
         .tooltip_text(crate::i18n::t("screen_capture"))
-        .valign(gtk::Align::Center)
+        .valign(gtk::Align::End)
         .css_classes(["flat", "circular", "line-composer-icon"])
         .build();
     let send_btn = gtk::Button::builder()
         .label(crate::i18n::t("send"))
-        .valign(gtk::Align::Center)
+        .valign(gtk::Align::End)
         .css_classes(["suggested-action", "pill", "line-send-btn"])
         .build();
     composer_row.append(&attach_btn);
@@ -646,7 +681,7 @@ pub fn build_shell_page() -> ShellWidgets {
     composer_row.append(&sticker_btn);
     composer_row.append(&mic_btn);
     composer_row.append(&capture_btn);
-    composer_row.append(&composer);
+    composer_row.append(&composer_frame);
     composer_row.append(&send_btn);
 
     // Recording overlay: cancel | live wave | timer | send (replaces composer; no toast)
@@ -807,6 +842,7 @@ pub fn build_shell_page() -> ShellWidgets {
         attachment_strip,
         attachment_scroll,
         composer,
+        composer_placeholder,
         composer_row,
         composer_stack,
         record_cancel_btn,
@@ -1458,10 +1494,27 @@ pub fn load_css() {
         .line-composer-entry {
             border-radius: 18px;
             min-height: 34px;
-            padding-top: 0;
-            padding-bottom: 0;
-            padding-left: 12px;
-            padding-right: 12px;
+            background: alpha(@view_bg_color, 0.92);
+            border: 1px solid alpha(@borders, 0.55);
+            padding: 0;
+        }
+        .line-composer-entry:focus-within {
+            border-color: alpha(@accent_color, 0.72);
+            box-shadow: inset 0 0 0 1px alpha(@accent_color, 0.35);
+        }
+        .line-composer-scroll {
+            background: transparent;
+            min-height: 34px;
+        }
+        .line-composer-view,
+        .line-composer-view text {
+            background: transparent;
+        }
+        .line-composer-view {
+            padding: 7px 12px;
+        }
+        .line-composer-placeholder {
+            padding: 7px 12px;
         }
         .line-send-btn {
             min-height: 34px;
@@ -1472,10 +1525,13 @@ pub fn load_css() {
             min-height: 32px;
             padding: 0 6px;
         }
-        .line-composer-narrow .line-composer-entry {
+        .line-composer-narrow .line-composer-entry,
+        .line-composer-narrow .line-composer-scroll {
             min-height: 32px;
-            padding-left: 10px;
-            padding-right: 10px;
+        }
+        .line-composer-narrow .line-composer-view,
+        .line-composer-narrow .line-composer-placeholder {
+            padding: 6px 10px;
         }
         .line-sticker-popover {
             padding: 0;
