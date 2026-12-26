@@ -1,4 +1,5 @@
 import type { ContactInfo } from "./chat_identity.ts";
+import { contactDisplayName } from "./contacts.ts";
 
 type Json = Record<string, unknown>;
 
@@ -186,7 +187,11 @@ export type ChatEventNameRuntime = {
   senderNameCache: Map<string, string>;
   getContacts?: (
     mids: string[],
-  ) => Promise<Array<{ mid?: string; displayName?: string }>>;
+  ) => Promise<
+    Array<
+      { mid?: string; displayName?: string; displayNameOverridden?: string }
+    >
+  >;
   maxCacheSize?: number;
 };
 
@@ -254,7 +259,7 @@ export async function hydrateChatEventNames(
       const contacts = await runtime.getContacts(mids);
       for (const c of contacts ?? []) {
         const mid = String(c?.mid ?? "");
-        const name = String(c?.displayName ?? "").trim();
+        const name = contactDisplayName(c, "");
         if (mid && name) {
           cacheName(runtime.senderNameCache, mid, name, runtime.maxCacheSize);
           resolved.add(mid);

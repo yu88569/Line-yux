@@ -1,6 +1,27 @@
+export function contactDisplayName(
+  contact:
+    | { displayName?: string; displayNameOverridden?: string }
+    | null
+    | undefined,
+  fallback: string,
+): string {
+  const overridden = typeof contact?.displayNameOverridden === "string"
+    ? contact.displayNameOverridden.trim()
+    : "";
+  if (overridden) return overridden;
+  const displayName = typeof contact?.displayName === "string"
+    ? contact.displayName.trim()
+    : "";
+  if (displayName) return displayName;
+  return fallback;
+}
+
 export function friendName(user: { mid: string; raw: unknown }): string {
-  const raw = user.raw as { contact?: { displayName?: string } };
-  return raw.contact?.displayName || user.mid;
+  const raw = user.raw as
+    | { contact?: { displayName?: string; displayNameOverridden?: string } }
+    | null
+    | undefined;
+  return contactDisplayName(raw?.contact, user.mid);
 }
 
 export function profileUrl(picturePath?: string | null): string | null {

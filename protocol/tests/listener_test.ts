@@ -363,6 +363,8 @@ Deno.test("listener routes only explicit contact/profile ops and ignores strange
         2,
         "NOTIFIED_BUDDY_UPDATE_PROFILE",
         78,
+        "UPDATE_CONTACT",
+        49,
       ] as const
     ) {
       client.emit(
@@ -404,6 +406,8 @@ Deno.test("listener routes only explicit contact/profile ops and ignores strange
       "u-prof-2",
       "u-prof-NOTIFIED_BUDDY_UPDATE_PROFILE",
       "u-prof-78",
+      "u-prof-UPDATE_CONTACT",
+      "u-prof-49",
     ]);
     assertEquals(contactAdded, [
       "u-add-ADD_CONTACT",

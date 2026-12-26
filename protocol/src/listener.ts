@@ -181,7 +181,9 @@ export function createListener(runtime: ListenerRuntime) {
           type === "NOTIFIED_UPDATE_PROFILE" ||
           type === "2" ||
           type === "NOTIFIED_BUDDY_UPDATE_PROFILE" ||
-          type === "78"
+          type === "78" ||
+          type === "UPDATE_CONTACT" ||
+          type === "49"
         ) {
           const mid = String(op.param1 ?? "");
           if (mid) {

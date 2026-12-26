@@ -1,6 +1,6 @@
-import { picturePathOf } from "./contacts.ts";
+import { contactDisplayName, picturePathOf } from "./contacts.ts";
 
-export const CONTACTS_CACHE_VERSION = 3;
+export const CONTACTS_CACHE_VERSION = 4;
 export const CHAT_CACHE_VERSION = 2;
 
 export type ContactInfo = {
@@ -30,6 +30,7 @@ export type ChatCache = {
 
 type ContactMetadata = {
   displayName?: string;
+  displayNameOverridden?: string;
   picturePath?: string;
   pictureStatus?: string;
   type?: string | number;
@@ -96,11 +97,22 @@ export type SenderPictureRuntime = {
 
 export type ContactSyncRuntime = IdentityRuntime & {
   senderPictureCache: Map<string, string | null>;
+  clearSenderName?: (mid: string) => void;
   getChatCache: () => ChatCache | null;
   saveChatCache: (cache: ChatCache) => Promise<void>;
   existingAvatar: (mid: string) => Promise<string | null>;
   hydrateAvatars: (chats: ChatRow[]) => Promise<void>;
   emitEvent: (event: string, payload?: Record<string, unknown>) => void;
+};
+
+export type ContactRenameRuntime = ContactSyncRuntime & {
+  getReqseq: () => Promise<number>;
+  updateContactSetting: (args: {
+    reqSeq: number;
+    mid: string;
+    flag: "CONTACT_SETTING_DISPLAY_NAME_OVERRIDE";
+    value: string;
+  }) => Promise<unknown>;
 };
 
 function contactInfoFromMetadata(
@@ -109,7 +121,7 @@ function contactInfoFromMetadata(
   fallbackKind: string,
 ): ContactInfo {
   return {
-    name: contact.displayName || mid,
+    name: contactDisplayName(contact, mid),
     picturePath: picturePathOf(contact),
     kind: isOfficialAccountContact(contact) ? "bot" : fallbackKind,
     muted: !!contact.notificationDisabled,
@@ -213,6 +225,7 @@ export async function handleProfileUpdate(
 ): Promise<void> {
   if (!mid || !mid.startsWith("u")) return;
   runtime.senderPictureCache.delete(mid);
+  runtime.clearSenderName?.(mid);
   const knownContact = runtime.contactIndex.has(mid);
   const chatCache = runtime.getChatCache();
   const row = chatCache?.chats.find((x) => x.mid === mid) ?? null;
@@ -282,4 +295,71 @@ export async function handleContactAdded(
   if (row.picturePath && !row.avatarPath) {
     void runtime.hydrateAvatars([row]);
   }
+}
+
+export async function renameContact(
+  mid: string,
+  rawName: string,
+  runtime: ContactRenameRuntime,
+): Promise<{ mid: string; name: string; overridden: string }> {
+  if (!mid || !mid.startsWith("u")) {
+    throw new Error("rename_dm_only");
+  }
+  const trimmed = rawName.trim();
+  await runtime.updateContactSetting({
+    reqSeq: await runtime.getReqseq(),
+    mid,
+    flag: "CONTACT_SETTING_DISPLAY_NAME_OVERRIDE",
+    value: trimmed,
+  });
+
+  const existing = runtime.contactIndex.get(mid);
+  const chatCache = runtime.getChatCache();
+  const row = chatCache?.chats.find((c) => c.mid === mid) ?? null;
+  const fallbackKind = existing?.kind ?? row?.kind ?? "dm";
+
+  let info: ContactInfo;
+  if (trimmed) {
+    info = {
+      name: trimmed,
+      picturePath: existing?.picturePath ?? row?.picturePath ?? null,
+      kind: fallbackKind,
+      muted: existing?.muted ?? row?.muted ?? false,
+    };
+  } else {
+    let fetched: ContactInfo | null = null;
+    const talk = runtime.getTalk();
+    if (talk) {
+      try {
+        const contact = await talk.getContact({ mid });
+        fetched = contactInfoFromMetadata(
+          mid,
+          { ...contact, displayNameOverridden: "" },
+          fallbackKind,
+        );
+      } catch {
+        // Fall back to existing contact info or mid if lookup fails.
+      }
+    }
+    info = fetched ?? {
+      name: existing?.name || mid,
+      picturePath: existing?.picturePath ?? row?.picturePath ?? null,
+      kind: fallbackKind,
+      muted: existing?.muted ?? row?.muted ?? false,
+    };
+  }
+
+  runtime.contactIndex.set(mid, info);
+  await runtime.saveContacts();
+  runtime.clearSenderName?.(mid);
+
+  if (row && chatCache) {
+    row.name = info.name;
+    chatCache.version = CHAT_CACHE_VERSION;
+    chatCache.at = Date.now();
+    await runtime.saveChatCache(chatCache);
+    runtime.emitEvent("chat_upsert", { chat: row, created: false });
+  }
+
+  return { mid, name: info.name, overridden: trimmed };
 }

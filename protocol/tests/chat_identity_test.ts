@@ -1,4 +1,4 @@
-import { assertEquals } from "@std/assert";
+import { assertEquals, assertRejects } from "@std/assert";
 import { Client } from "@evex/linejs";
 import { BaseClient } from "@evex/linejs/base";
 import { join } from "@std/path";
@@ -9,6 +9,7 @@ import {
   type ChatCache,
   chatInfo,
   type ContactInfo,
+  type ContactRenameRuntime,
   type ContactSyncRuntime,
   fallbackKindForMid,
   handleContactAdded,
@@ -16,9 +17,11 @@ import {
   type IdentityRuntime,
   isOfficialAccountContact,
   pruneUserContacts,
+  renameContact,
   resolveContactInfo,
   resolveSenderPicture,
 } from "../src/chat_identity.ts";
+import { contactDisplayName, friendName } from "../src/contacts.ts";
 import { resolveSenderAvatar } from "../src/sender_avatar.ts";
 
 function fixture() {
@@ -761,4 +764,271 @@ Deno.test("isOfficialAccountContact and fallbackKindForMid classify OA, rooms, a
   assertEquals(fallbackKindForMid("r123"), "group");
   assertEquals(fallbackKindForMid("b123"), "bot");
   assertEquals(fallbackKindForMid("m123"), "openchat");
+});
+
+Deno.test("contactDisplayName prefers displayNameOverridden over displayName over fallback", () => {
+  assertEquals(
+    contactDisplayName(
+      { displayName: "Alice", displayNameOverridden: "  Ali  " },
+      "u-alice",
+    ),
+    "Ali",
+  );
+  assertEquals(
+    contactDisplayName(
+      { displayName: "  Alice  ", displayNameOverridden: "   " },
+      "u-alice",
+    ),
+    "Alice",
+  );
+  assertEquals(
+    contactDisplayName(
+      { displayName: "   ", displayNameOverridden: "" },
+      "u-alice",
+    ),
+    "u-alice",
+  );
+  assertEquals(contactDisplayName(null, "u-alice"), "u-alice");
+  assertEquals(contactDisplayName(undefined, "u-alice"), "u-alice");
+  assertEquals(
+    friendName({
+      mid: "u-alice",
+      raw: {
+        contact: { displayName: "Alice", displayNameOverridden: "Bestie" },
+      },
+    }),
+    "Bestie",
+  );
+});
+
+Deno.test("renameContact sets display name override, updates caches in place, and does not promote chat", async () => {
+  const contactIndex = new Map<string, ContactInfo>([
+    ["u-friend", {
+      name: "Alice",
+      picturePath: "/alice.jpg",
+      kind: "dm",
+      muted: true,
+    }],
+  ]);
+  let chatCache: ChatCache | null = {
+    version: CHAT_CACHE_VERSION,
+    at: 100,
+    chats: [
+      {
+        mid: "c-group",
+        name: "Group",
+        kind: "group",
+        avatarPath: null,
+        lastActivity: 5000,
+        unread: 0,
+        preview: "hi",
+        muted: false,
+      },
+      {
+        mid: "u-friend",
+        name: "Alice",
+        kind: "dm",
+        avatarPath: null,
+        picturePath: "/alice.jpg",
+        lastActivity: 1200,
+        unread: 2,
+        preview: "hello",
+        muted: true,
+      },
+    ],
+  };
+  const rpcArgs: Array<{
+    reqSeq: number;
+    mid: string;
+    flag: "CONTACT_SETTING_DISPLAY_NAME_OVERRIDE";
+    value: string;
+  }> = [];
+  const clearedSenderNames: string[] = [];
+  const events: Array<{ event: string; payload?: Record<string, unknown> }> =
+    [];
+  let savedContacts = 0;
+  let savedChats = 0;
+
+  const runtime: ContactRenameRuntime = {
+    contactIndex,
+    senderPictureCache: new Map(),
+    clearSenderName: (mid) => clearedSenderNames.push(mid),
+    getTalk: () => ({
+      getContact: () => Promise.reject(new Error("should not refetch")),
+      getChat: () => Promise.reject(new Error("unused")),
+    }),
+    saveContacts: () => {
+      savedContacts++;
+      return Promise.resolve();
+    },
+    getChatCache: () => chatCache,
+    saveChatCache: (cache) => {
+      chatCache = cache;
+      savedChats++;
+      return Promise.resolve();
+    },
+    existingAvatar: () => Promise.resolve(null),
+    hydrateAvatars: () => Promise.resolve(),
+    emitEvent: (event, payload) => events.push({ event, payload }),
+    getReqseq: () => Promise.resolve(42),
+    updateContactSetting: (args) => {
+      rpcArgs.push(args);
+      return Promise.resolve();
+    },
+  };
+
+  const result = await renameContact("u-friend", "  Alice Work  ", runtime);
+  assertEquals(result, {
+    mid: "u-friend",
+    name: "Alice Work",
+    overridden: "Alice Work",
+  });
+  assertEquals(rpcArgs, [{
+    reqSeq: 42,
+    mid: "u-friend",
+    flag: "CONTACT_SETTING_DISPLAY_NAME_OVERRIDE",
+    value: "Alice Work",
+  }]);
+  assertEquals(contactIndex.get("u-friend"), {
+    name: "Alice Work",
+    picturePath: "/alice.jpg",
+    kind: "dm",
+    muted: true,
+  });
+  assertEquals(savedContacts, 1);
+  assertEquals(savedChats, 1);
+  assertEquals(clearedSenderNames, ["u-friend"]);
+  assertEquals(chatCache?.chats.map((c) => c.mid), ["c-group", "u-friend"]);
+  assertEquals(chatCache?.chats[1].name, "Alice Work");
+  assertEquals(chatCache?.chats[1].lastActivity, 1200);
+  assertEquals(events, [{
+    event: "chat_upsert",
+    payload: { chat: chatCache?.chats[1], created: false },
+  }]);
+});
+
+Deno.test("renameContact clears override with empty/whitespace string and restores displayName", async () => {
+  const contactIndex = new Map<string, ContactInfo>([
+    ["u-friend", {
+      name: "Alice Work",
+      picturePath: "/alice.jpg",
+      kind: "dm",
+      muted: false,
+    }],
+  ]);
+  let chatCache: ChatCache | null = {
+    version: CHAT_CACHE_VERSION,
+    at: 100,
+    chats: [
+      {
+        mid: "u-friend",
+        name: "Alice Work",
+        kind: "dm",
+        avatarPath: null,
+        picturePath: "/alice.jpg",
+        lastActivity: 500,
+        unread: 0,
+        preview: "yo",
+        muted: false,
+      },
+    ],
+  };
+  const rpcArgs: Array<{
+    reqSeq: number;
+    mid: string;
+    flag: "CONTACT_SETTING_DISPLAY_NAME_OVERRIDE";
+    value: string;
+  }> = [];
+  const clearedSenderNames: string[] = [];
+  const events: Array<{ event: string; payload?: Record<string, unknown> }> =
+    [];
+
+  const runtime: ContactRenameRuntime = {
+    contactIndex,
+    senderPictureCache: new Map(),
+    clearSenderName: (mid) => clearedSenderNames.push(mid),
+    getTalk: () => ({
+      // Simulate read-after-write lag where server still returns the old override.
+      getContact: () =>
+        Promise.resolve({
+          displayName: "Alice Original",
+          displayNameOverridden: "Alice Work",
+          picturePath: "/alice-new.jpg",
+          notificationDisabled: false,
+        }),
+      getChat: () => Promise.reject(new Error("unused")),
+    }),
+    saveContacts: () => Promise.resolve(),
+    getChatCache: () => chatCache,
+    saveChatCache: (cache) => {
+      chatCache = cache;
+      return Promise.resolve();
+    },
+    existingAvatar: () => Promise.resolve(null),
+    hydrateAvatars: () => Promise.resolve(),
+    emitEvent: (event, payload) => events.push({ event, payload }),
+    getReqseq: () => Promise.resolve(7),
+    updateContactSetting: (args) => {
+      rpcArgs.push(args);
+      return Promise.resolve();
+    },
+  };
+
+  const result = await renameContact("u-friend", "   ", runtime);
+  assertEquals(result, {
+    mid: "u-friend",
+    name: "Alice Original",
+    overridden: "",
+  });
+  assertEquals(rpcArgs, [{
+    reqSeq: 7,
+    mid: "u-friend",
+    flag: "CONTACT_SETTING_DISPLAY_NAME_OVERRIDE",
+    value: "",
+  }]);
+  assertEquals(contactIndex.get("u-friend"), {
+    name: "Alice Original",
+    picturePath: "/alice-new.jpg",
+    kind: "dm",
+    muted: false,
+  });
+  assertEquals(clearedSenderNames, ["u-friend"]);
+  assertEquals(chatCache?.chats[0].name, "Alice Original");
+  assertEquals(chatCache?.chats[0].lastActivity, 500);
+  assertEquals(events, [{
+    event: "chat_upsert",
+    payload: { chat: chatCache?.chats[0], created: false },
+  }]);
+});
+
+Deno.test("renameContact rejects non-user mids with rename_dm_only", async () => {
+  let called = false;
+  const runtime: ContactRenameRuntime = {
+    contactIndex: new Map(),
+    senderPictureCache: new Map(),
+    getTalk: () => null,
+    saveContacts: () => Promise.resolve(),
+    getChatCache: () => null,
+    saveChatCache: () => Promise.resolve(),
+    existingAvatar: () => Promise.resolve(null),
+    hydrateAvatars: () => Promise.resolve(),
+    emitEvent: () => {},
+    getReqseq: () => {
+      called = true;
+      return Promise.resolve(1);
+    },
+    updateContactSetting: () => {
+      called = true;
+      return Promise.resolve();
+    },
+  };
+
+  for (const badMid of ["c-group", "r-room", "m-openchat", ""]) {
+    await assertRejects(
+      () => renameContact(badMid, "New Name", runtime),
+      Error,
+      "rename_dm_only",
+    );
+  }
+  assertEquals(called, false);
 });

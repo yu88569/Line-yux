@@ -25,7 +25,7 @@ import {
 } from "./storage.ts";
 import { AuthStore, LineDevice } from "./auth.ts";
 import { CachePolicy, FOREVER_MS, policyFor } from "./cache_policy.ts";
-import { picturePathOf, profileUrl } from "./contacts.ts";
+import { contactDisplayName, picturePathOf, profileUrl } from "./contacts.ts";
 import { coerceI64, messageChatMid, normalizeRaw } from "./messages.ts";
 import {
   attachmentName,
@@ -50,6 +50,7 @@ import {
   isOfficialAccountContact,
   isOfficialAccountMid,
   pruneUserContacts,
+  renameContact,
   resolveContactInfo as resolveIdentity,
   resolveSenderPicture,
 } from "./chat_identity.ts";
@@ -423,7 +424,13 @@ const listener = createListener({
   upsertChatFromMessage,
   hydrateLiveMedia,
   onContactAdded: (mid) => handleContactAdded(mid, contactSyncRuntime),
-  onProfileUpdated: (mid) => handleProfileUpdate(mid, contactSyncRuntime),
+  onProfileUpdated: async (mid) => {
+    await handleProfileUpdate(mid, contactSyncRuntime);
+    if (mid.startsWith("u") && contactIndex.has(mid)) {
+      const friends = await buildFriendsList();
+      emitEvent("friends_updated", { friends, count: friends.length });
+    }
+  },
   emitEvent,
 });
 
@@ -909,7 +916,7 @@ async function refreshContactIndex(
             ? "bot"
             : "dm";
           contactIndex.set(mid, {
-            name: c.displayName || mid,
+            name: contactDisplayName(c, mid),
             picturePath: picturePathOf({
               picturePath: c.picturePath,
               pictureStatus: c.pictureStatus,
@@ -926,7 +933,7 @@ async function refreshContactIndex(
           try {
             const c = await client.base.talk.getContact({ mid });
             contactIndex.set(mid, {
-              name: c.displayName || mid,
+              name: contactDisplayName(c, mid),
               picturePath: picturePathOf({
                 picturePath: c.picturePath,
                 pictureStatus: c.pictureStatus,
@@ -1742,6 +1749,9 @@ async function resolveContactInfo(mid: string): Promise<ContactInfo> {
 const contactSyncRuntime = {
   contactIndex,
   senderPictureCache,
+  clearSenderName: (mid: string) => {
+    senderNameCache.delete(mid);
+  },
   getTalk: () => client?.base.talk ?? null,
   saveContacts: saveDiskContacts,
   getChatCache: () => chatCache,
@@ -2302,6 +2312,7 @@ async function handle(req: Json) {
             ) => Promise<{
               mid?: string;
               displayName?: string;
+              displayNameOverridden?: string;
               picturePath?: string;
             }>;
           const contact = await findByUserId({ userid });
@@ -2327,8 +2338,9 @@ async function handle(req: Json) {
           } catch {
             /* already friends / different API shape */
           }
+          const displayName = contactDisplayName(contact, userid);
           contactIndex.set(String(mid), {
-            name: contact.displayName || userid,
+            name: displayName,
             picturePath: contact.picturePath ?? null,
             kind: "dm",
             muted: false,
@@ -2336,7 +2348,7 @@ async function handle(req: Json) {
           await saveDiskContacts();
           ok(id, {
             mid,
-            displayName: contact.displayName ?? userid,
+            displayName,
           });
         } catch (e) {
           fail(id, e instanceof Error ? e.message : String(e));
@@ -2378,6 +2390,28 @@ async function handle(req: Json) {
           }
           emitEvent("chat_mute", { mid, muted });
           ok(id, { mid, muted });
+        } catch (e) {
+          fail(id, e instanceof Error ? e.message : String(e));
+        }
+        break;
+      }
+      case "rename_friend": {
+        if (!client) {
+          fail(id, "not_logged_in");
+          break;
+        }
+        const mid = String(params.mid ?? "").trim();
+        const name = String(params.name ?? "");
+        try {
+          const renamed = await renameContact(mid, name, {
+            ...contactSyncRuntime,
+            getReqseq: () => client!.base.getReqseq(),
+            updateContactSetting: (args) =>
+              client!.base.talk.updateContactSetting(args),
+          });
+          const friends = await buildFriendsList();
+          emitEvent("friends_updated", { friends, count: friends.length });
+          ok(id, renamed);
         } catch (e) {
           fail(id, e instanceof Error ? e.message : String(e));
         }
