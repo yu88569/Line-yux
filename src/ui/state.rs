@@ -110,6 +110,7 @@ pub(super) struct AppState {
     pub settings_btn: gtk::Button,
     pub friends_btn: gtk::Button,
     pub friends_ui: Rc<RefCell<Option<friends::FriendsUi>>>,
+    pub rename_friend_ui: Rc<RefCell<Option<gtk::Window>>>,
     pub side_title: gtk::Label,
     pub search_entry: gtk::SearchEntry,
     pub compact_search_btn: gtk::Button,
@@ -219,6 +220,10 @@ pub(super) enum Pending {
     Login,
     ListChats,
     ListFriends,
+    RenameFriend {
+        mid: String,
+        name: String,
+    },
     FetchMessages {
         chat_mid: String,
     },

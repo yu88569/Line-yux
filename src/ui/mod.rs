@@ -248,6 +248,7 @@ fn build_state_with_config(
         settings_btn: shell.settings_btn,
         friends_btn: shell.friends_btn,
         friends_ui: Rc::new(RefCell::new(None)),
+        rename_friend_ui: Rc::new(RefCell::new(None)),
         side_title: shell.side_title,
         search_entry: shell.search_entry,
         compact_search_btn: shell.compact_search_btn,
@@ -1749,6 +1750,9 @@ fn wire_actions(state: &AppState) {
                     notes::fail_pending_notes(&s2);
                     notes::close_all_notes(&s2);
                     categories::close_windows(&s2);
+                    if let Some(win) = s2.rename_friend_ui.borrow_mut().take() {
+                        win.close();
+                    }
                     s2.notes_btn.set_sensitive(false);
                     s2.pending.borrow_mut().clear();
                     s2.last_marked_read.borrow_mut().clear();
@@ -1803,6 +1807,9 @@ fn wire_actions(state: &AppState) {
                     notes::fail_pending_notes(&s2);
                     notes::close_all_notes(&s2);
                     categories::close_windows(&s2);
+                    if let Some(win) = s2.rename_friend_ui.borrow_mut().take() {
+                        win.close();
+                    }
                     s2.notes_btn.set_sensitive(false);
                     s2.pending.borrow_mut().clear();
                     s2.last_marked_read.borrow_mut().clear();
@@ -1985,6 +1992,18 @@ fn open_friends_popup(state: &AppState) {
                     open_chat(&s2, &chat);
                 })
             },
+            on_rename: {
+                let s2 = state.clone();
+                Rc::new(move |friend: ChatInfo| {
+                    let parent = s2
+                        .friends_ui
+                        .borrow()
+                        .as_ref()
+                        .map(|u| u.window.clone())
+                        .unwrap_or_else(|| s2.window.clone().upcast::<gtk::Window>());
+                    open_rename_friend_dialog(&s2, &parent, &friend.mid);
+                })
+            },
             request_list: {
                 let s2 = state.clone();
                 Rc::new(move || request_friends_list(&s2))
@@ -2020,6 +2039,71 @@ fn request_friends_list(state: &AppState) {
             &crate::i18n::tf("friend_failed", &[("error", &e.to_string())]),
         ),
     }
+}
+
+fn open_rename_friend_dialog(state: &AppState, parent: &impl IsA<gtk::Window>, mid: &str) {
+    if let Some(prev) = state.rename_friend_ui.borrow_mut().take() {
+        prev.close();
+    }
+    let friend = state
+        .friends_ui
+        .borrow()
+        .as_ref()
+        .and_then(|ui| ui.friends.borrow().iter().find(|f| f.mid == mid).cloned())
+        .or_else(|| state.chats.borrow().iter().find(|c| c.mid == mid).cloned())
+        .unwrap_or_else(|| ChatInfo {
+            mid: mid.to_string(),
+            name: mid.to_string(),
+            kind: "dm".into(),
+            avatar_path: None,
+            last_activity: 0,
+            unread: 0,
+            preview: String::new(),
+            muted: false,
+        });
+    let s = state.clone();
+    let target_mid = mid.to_string();
+    let window = friends::open_rename_dialog(
+        parent,
+        &friend,
+        Rc::new(
+            move |new_name| match s.sidecar.rename_friend(&target_mid, &new_name) {
+                Ok(id) => {
+                    s.pending.borrow_mut().insert(
+                        id,
+                        Pending::RenameFriend {
+                            mid: target_mid.clone(),
+                            name: new_name,
+                        },
+                    );
+                }
+                Err(e) => toast(
+                    &s,
+                    &crate::i18n::tf("friend_rename_failed", &[("error", &e.to_string())]),
+                ),
+            },
+        ),
+    );
+    {
+        let s = state.clone();
+        window.connect_close_request(move |win| {
+            let mut slot = s.rename_friend_ui.borrow_mut();
+            if slot.as_ref().is_some_and(|w| w == win) {
+                *slot = None;
+            }
+            glib::Propagation::Proceed
+        });
+    }
+    {
+        let s = state.clone();
+        window.connect_destroy(move |win| {
+            let mut slot = s.rename_friend_ui.borrow_mut();
+            if slot.as_ref().is_some_and(|w| w == win) {
+                *slot = None;
+            }
+        });
+    }
+    *state.rename_friend_ui.borrow_mut() = Some(window);
 }
 
 fn open_chat(state: &AppState, chat: &ChatInfo) {

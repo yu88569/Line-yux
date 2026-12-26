@@ -78,7 +78,8 @@ fn activate_visible_item(state: &AppState, mid: &str, item: usize) {
         .into_iter()
         .filter(|w| w.type_().name() == "GtkModelButton")
         .collect();
-    assert_eq!(buttons.len(), 4);
+    let expected_buttons = if mid.starts_with('u') { 5 } else { 4 };
+    assert_eq!(buttons.len(), expected_buttons);
     assert!(buttons[item].is_mapped());
     assert!(buttons[item].is_sensitive());
     assert!(
@@ -692,7 +693,13 @@ fn gtk_menu_actions_mutate_real_state_and_show_status_icons() {
     );
     state.window.destroy();
     state.discord.shutdown();
-    for name in ["hide-chat", "mute-chat", "pin-chat", "chat-categories"] {
+    for name in [
+        "hide-chat",
+        "mute-chat",
+        "pin-chat",
+        "chat-categories",
+        "rename-friend",
+    ] {
         app.remove_action(name);
     }
     drain();
@@ -2151,7 +2158,13 @@ fn gtk_chat_categories_filter_manage_persist_and_compact() {
 
     state.window.destroy();
     state.discord.shutdown();
-    for name in ["hide-chat", "mute-chat", "pin-chat", "chat-categories"] {
+    for name in [
+        "hide-chat",
+        "mute-chat",
+        "pin-chat",
+        "chat-categories",
+        "rename-friend",
+    ] {
         app.remove_action(name);
     }
     drain();
@@ -2258,6 +2271,239 @@ fn gtk_composer_shift_enter_inserts_newline_and_enter_sends() {
 
     state.window.destroy();
     state.discord.shutdown();
+    drain();
+    std::fs::remove_dir_all(temp).unwrap();
+}
+
+#[test]
+#[ignore = "requires a GTK display"]
+fn gtk_friend_rename_context_menus_dialog_and_live_sync() {
+    let (temp, _, app, state) = chat_fixture("friend-rename", "dev.linegtk.FriendRenameFixture");
+    let log = temp.join("requests.jsonl");
+    std::fs::write(
+        temp.join("protocol/line-gtk-protocol"),
+        format!(
+            "#!/bin/sh\nwhile IFS= read -r line; do printf '%s\\n' \"$line\" >> '{}'; done\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    state.sidecar.restart().unwrap();
+    wire_actions(&state);
+    *state.session_ready.borrow_mut() = true;
+    *state.restored_last_chat.borrow_mut() = true;
+    state.stack.set_visible_child_name("shell");
+    state.window.set_default_size(1000, 700);
+    state.window.present();
+
+    let mut alice = chat("u-alice", 200);
+    alice.name = "Alice".into();
+    alice.kind = "dm".into();
+    let mut bob = chat("u-bob", 100);
+    bob.name = "Bob".into();
+    bob.kind = "dm".into();
+    let mut group = chat("c-group", 50);
+    group.name = "Team".into();
+    group.kind = "group".into();
+    apply_chats(&state, vec![alice.clone(), bob.clone(), group], false);
+    state.current_chat.borrow_mut().replace("u-alice".into());
+    state.chat_title.set_text("Alice");
+    select_sidebar_chat(&state, Some("u-alice"));
+
+    // 1. FriendsUi right-click: section header shows no popover, friend row shows 1-item Rename menu.
+    let renamed_friends = Rc::new(RefCell::new(Vec::<ChatInfo>::new()));
+    let renamed_capture = renamed_friends.clone();
+    let ui = friends::open_friends(
+        &state.window,
+        friends::FriendsDeps {
+            sidecar: state.sidecar.clone(),
+            toast: Rc::new(|_| {}),
+            on_open: Rc::new(|_| {}),
+            on_rename: Rc::new(move |friend| {
+                renamed_capture.borrow_mut().push(friend);
+            }),
+            request_list: Rc::new(|| {}),
+        },
+    );
+    friends::apply_friends(&ui, vec![alice.clone(), bob.clone()]);
+    wait_for(|| {
+        ui.list
+            .row_at_index(1)
+            .is_some_and(|r| r.is_mapped() && r.height() > 0)
+    });
+    assert!(ui.row_mids.borrow()[0].is_none());
+    assert_eq!(ui.row_mids.borrow()[1].as_deref(), Some("u-alice"));
+
+    let friend_gesture = ui
+        .list
+        .observe_controllers()
+        .iter::<glib::Object>()
+        .filter_map(Result::ok)
+        .find_map(|c| {
+            c.downcast::<gtk::GestureClick>()
+                .ok()
+                .filter(|g| g.button() == 3)
+        })
+        .expect("friends list has right-click gesture");
+
+    let header_row = ui.list.row_at_index(0).unwrap();
+    let header_pt = header_row
+        .compute_point(&ui.list, &gtk::graphene::Point::new(12.0, 6.0))
+        .unwrap();
+    friend_gesture.emit_by_name::<()>(
+        "pressed",
+        &[&1i32, &(header_pt.x() as f64), &(header_pt.y() as f64)],
+    );
+    drain();
+    let header_popover = descendants(ui.list.upcast_ref()).into_iter().find_map(|w| {
+        w.downcast::<gtk::PopoverMenu>()
+            .ok()
+            .filter(|p| p.is_visible())
+    });
+    assert!(
+        header_popover.is_none(),
+        "right-clicking a section header must not open a PopoverMenu"
+    );
+
+    let friend_row = ui.list.row_at_index(1).unwrap();
+    let friend_pt = friend_row
+        .compute_point(&ui.list, &gtk::graphene::Point::new(12.0, 12.0))
+        .unwrap();
+    friend_gesture.emit_by_name::<()>(
+        "pressed",
+        &[&1i32, &(friend_pt.x() as f64), &(friend_pt.y() as f64)],
+    );
+    drain();
+    let popover = descendants(ui.list.upcast_ref())
+        .into_iter()
+        .find_map(|w| {
+            w.downcast::<gtk::PopoverMenu>()
+                .ok()
+                .filter(|p| p.is_visible())
+        })
+        .expect("right-clicking a friend row opens visible PopoverMenu");
+    let buttons: Vec<_> = descendants(popover.upcast_ref())
+        .into_iter()
+        .filter(|w| w.type_().name() == "GtkModelButton")
+        .collect();
+    assert_eq!(buttons.len(), 1);
+    assert!(buttons[0].is_mapped());
+    assert!(buttons[0].is_sensitive());
+    assert!(buttons[0].activate());
+    drain();
+    assert!(!popover.is_visible());
+    assert!(popover.parent().is_none());
+    assert_eq!(renamed_friends.borrow().len(), 1);
+    assert_eq!(renamed_friends.borrow()[0].mid, "u-alice");
+
+    *state.friends_ui.borrow_mut() = Some(ui);
+
+    // 2. open_rename_friend_dialog pre-fills current name; editing & clicking Save closes dialog.
+    open_rename_friend_dialog(&state, &state.window, "u-alice");
+    drain();
+    let dialog = state
+        .rename_friend_ui
+        .borrow()
+        .clone()
+        .expect("rename dialog stored in state");
+    assert_eq!(dialog.widget_name(), "friend-rename-window");
+    let dialog_widgets = descendants(dialog.upcast_ref());
+    let entry = dialog_widgets
+        .iter()
+        .find_map(|w| {
+            w.downcast_ref::<gtk::Entry>()
+                .filter(|e| e.widget_name() == "friend-rename-entry")
+                .cloned()
+        })
+        .expect("rename entry exists");
+    assert_eq!(entry.text(), "Alice");
+    entry.set_text("  Zara  ");
+    let save_btn = dialog_widgets
+        .iter()
+        .find_map(|w| {
+            w.downcast_ref::<gtk::Button>()
+                .filter(|b| b.widget_name() == "friend-rename-save")
+                .cloned()
+        })
+        .expect("rename save button exists");
+    save_btn.emit_clicked();
+    drain();
+    assert!(!dialog.is_visible());
+    assert!(state.rename_friend_ui.borrow().is_none());
+    wait_for(|| {
+        std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .contains("rename_friend")
+    });
+    let request: serde_json::Value = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .find(|r| r["method"] == "rename_friend")
+        .unwrap();
+    assert_eq!(request["params"]["mid"], "u-alice");
+    assert_eq!(request["params"]["name"], "Zara");
+
+    // 3. Sidebar right-click on DM shows 5 items, item 4 opens rename dialog, ChatUpsert syncs everywhere.
+    activate_visible_item(&state, "u-alice", 4);
+    let sidebar_dialog = state
+        .rename_friend_ui
+        .borrow()
+        .clone()
+        .expect("sidebar item 4 opens rename dialog");
+    assert_eq!(sidebar_dialog.widget_name(), "friend-rename-window");
+    sidebar_dialog.close();
+    drain();
+    assert!(state.rename_friend_ui.borrow().is_none());
+
+    let mut renamed_chat = alice.clone();
+    renamed_chat.name = "Zara".into();
+    handle_event(&state, ProtocolEvent::ChatUpsert { chat: renamed_chat });
+    drain();
+
+    let sidebar_row = row(&state, "u-alice");
+    let sidebar_label = descendants(sidebar_row.upcast_ref())
+        .into_iter()
+        .filter_map(|w| w.downcast::<gtk::Label>().ok())
+        .find(|label| label.has_css_class("line-chat-name"))
+        .unwrap();
+    assert_eq!(sidebar_label.text(), "Zara");
+    assert_eq!(state.chat_title.text(), "Zara");
+    {
+        let friends_ui_ref = state.friends_ui.borrow();
+        let ui = friends_ui_ref.as_ref().unwrap();
+        assert_eq!(
+            ui.friends
+                .borrow()
+                .iter()
+                .find(|f| f.mid == "u-alice")
+                .unwrap()
+                .name,
+            "Zara"
+        );
+        let friend_labels: Vec<String> = descendants(ui.list.upcast_ref())
+            .into_iter()
+            .filter_map(|w| w.downcast::<gtk::Label>().ok())
+            .map(|l| l.text().to_string())
+            .collect();
+        assert!(friend_labels.iter().any(|t| t == "Zara"));
+        assert!(friend_labels.iter().any(|t| t == "Z"));
+    }
+
+    if let Some(ui) = state.friends_ui.borrow_mut().take() {
+        ui.window.close();
+    }
+    state.window.destroy();
+    state.discord.shutdown();
+    for name in [
+        "hide-chat",
+        "mute-chat",
+        "pin-chat",
+        "chat-categories",
+        "rename-friend",
+    ] {
+        app.remove_action(name);
+    }
     drain();
     std::fs::remove_dir_all(temp).unwrap();
 }

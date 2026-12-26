@@ -633,5 +633,12 @@
   "cat_err_not_found": "Category not found",
   "cat_err_builtin_immutable": "Default categories cannot be renamed or deleted",
   "cat_err_all_visible": "The \"All\" category must always remain visible",
-  "settings_chats": "Chats"
+  "settings_chats": "Chats",
+  "save": "Save",
+  "rename_friend": "Rename",
+  "rename_friend_title": "Rename friend",
+  "rename_friend_placeholder": "Display name",
+  "rename_friend_hint": "Leave blank and save to restore the original name",
+  "friend_renamed": "Renamed to {name}",
+  "friend_rename_failed": "Rename failed: {error}"
 }

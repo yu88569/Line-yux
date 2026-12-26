@@ -2,9 +2,10 @@ use crate::i18n;
 use crate::protocol::ChatInfo;
 use crate::sidecar::Sidecar;
 use gtk::gdk;
+use gtk::gio;
 use gtk::glib;
 use gtk::prelude::*;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -24,6 +25,7 @@ pub struct FriendsDeps {
     pub sidecar: Rc<Sidecar>,
     pub toast: Rc<dyn Fn(&str)>,
     pub on_open: Rc<dyn Fn(ChatInfo)>,
+    pub on_rename: Rc<dyn Fn(ChatInfo)>,
     pub request_list: Rc<dyn Fn()>,
 }
 
@@ -187,6 +189,49 @@ pub fn open_friends(parent: &impl IsA<gtk::Window>, deps: FriendsDeps) -> Friend
         search.connect_search_changed(move |entry| {
             filter_friend_rows_inner(&list2, &friends2, &row_mids2, &entry.text());
         });
+    }
+
+    {
+        let group = gio::SimpleActionGroup::new();
+        let rename = gio::SimpleAction::new("rename", Some(glib::VariantTy::STRING));
+        let on_rename = deps.on_rename.clone();
+        let friends2 = friends.clone();
+        rename.connect_activate(move |_, param| {
+            let Some(mid) = param.and_then(|v| v.str()) else {
+                return;
+            };
+            if let Some(friend) = friends2.borrow().iter().find(|f| f.mid == mid).cloned() {
+                on_rename(friend);
+            }
+        });
+        group.add_action(&rename);
+        list.insert_action_group("friend", Some(&group));
+
+        let gesture = gtk::GestureClick::new();
+        gesture.set_button(3);
+        gesture.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let list2 = list.clone();
+        let row_mids2 = row_mids.clone();
+        gesture.connect_pressed(move |gesture, _, x, y| {
+            let Some(row) = list2.row_at_y(y as i32) else {
+                return;
+            };
+            let idx = row.index();
+            if idx < 0 {
+                return;
+            }
+            let mid = row_mids2.borrow().get(idx as usize).and_then(|m| m.clone());
+            let Some(mid) = mid else {
+                return;
+            };
+            gesture.set_state(gtk::EventSequenceState::Claimed);
+            let menu = gio::Menu::new();
+            let item = gio::MenuItem::new(Some(&i18n::t("rename_friend")), None);
+            item.set_action_and_target_value(Some("friend.rename"), Some(&mid.to_variant()));
+            menu.append_item(&item);
+            show_friend_context_popover(&list2, &menu, x, y);
+        });
+        list.add_controller(gesture);
     }
 
     {
@@ -502,4 +547,193 @@ fn is_decorative(ch: char) -> bool {
 
 pub fn set_friends_loading(ui: &FriendsUi) {
     ui.stack.set_visible_child_name("loading");
+}
+
+fn show_friend_context_popover(
+    list: &gtk::ListBox,
+    menu: &gio::Menu,
+    x: f64,
+    y: f64,
+) -> gtk::PopoverMenu {
+    let popover = gtk::PopoverMenu::from_model(Some(menu));
+    popover.set_has_arrow(false);
+    popover.set_parent(list);
+    popover.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+    let weak = popover.downgrade();
+    let destroy_handler = RefCell::new(Some(list.connect_destroy(move |_| {
+        if let Some(p) = weak.upgrade()
+            && p.parent().is_some()
+        {
+            p.unparent();
+        }
+    })));
+    let weak_list = list.downgrade();
+    popover.connect_closed(move |p| {
+        if let Some(handler) = destroy_handler.borrow_mut().take()
+            && let Some(list) = weak_list.upgrade()
+        {
+            list.disconnect(handler);
+        }
+        let p = p.clone();
+        glib::idle_add_local_once(move || {
+            if p.parent().is_some() {
+                p.unparent();
+            }
+        });
+    });
+    popover.popup();
+    popover
+}
+
+pub fn open_rename_dialog(
+    parent: &impl IsA<gtk::Window>,
+    friend: &ChatInfo,
+    on_submit: Rc<dyn Fn(String)>,
+) -> gtk::Window {
+    let title = i18n::t("rename_friend_title");
+    let window = gtk::Window::builder()
+        .transient_for(parent)
+        .modal(true)
+        .default_width(380)
+        .resizable(false)
+        .title(&title)
+        .build();
+    window.set_widget_name("friend-rename-window");
+
+    let header = libadwaita::HeaderBar::builder()
+        .title_widget(
+            &gtk::Label::builder()
+                .label(&title)
+                .css_classes(["heading"])
+                .build(),
+        )
+        .build();
+
+    let root = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(0)
+        .build();
+    root.append(&header);
+
+    let content = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(10)
+        .margin_start(16)
+        .margin_end(16)
+        .margin_top(16)
+        .margin_bottom(16)
+        .build();
+
+    let entry = gtk::Entry::builder()
+        .text(&friend.name)
+        .placeholder_text(i18n::t("rename_friend_placeholder"))
+        .hexpand(true)
+        .build();
+    entry.set_widget_name("friend-rename-entry");
+
+    let hint = gtk::Label::builder()
+        .label(i18n::t("rename_friend_hint"))
+        .xalign(0.0)
+        .wrap(true)
+        .css_classes(["dim-label", "caption"])
+        .build();
+
+    let btn_row = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(8)
+        .halign(gtk::Align::End)
+        .margin_top(4)
+        .build();
+
+    let cancel_btn = gtk::Button::builder().label(i18n::t("cancel")).build();
+    cancel_btn.set_widget_name("friend-rename-cancel");
+
+    let save_btn = gtk::Button::builder()
+        .label(i18n::t("save"))
+        .css_classes(["suggested-action"])
+        .build();
+    save_btn.set_widget_name("friend-rename-save");
+
+    btn_row.append(&cancel_btn);
+    btn_row.append(&save_btn);
+
+    content.append(&entry);
+    content.append(&hint);
+    content.append(&btn_row);
+    root.append(&content);
+    window.set_child(Some(&root));
+
+    {
+        let win_weak = window.downgrade();
+        cancel_btn.connect_clicked(move |_| {
+            if let Some(win) = win_weak.upgrade() {
+                win.close();
+            }
+        });
+    }
+
+    let submitted = Rc::new(Cell::new(false));
+    let do_submit: Rc<dyn Fn()> = {
+        let entry2 = entry.clone();
+        let win_weak = window.downgrade();
+        let on_submit = on_submit.clone();
+        let submitted = submitted.clone();
+        Rc::new(move || {
+            if submitted.replace(true) {
+                return;
+            }
+            let new_name = entry2.text().trim().to_string();
+            on_submit(new_name);
+            if let Some(win) = win_weak.upgrade() {
+                win.close();
+            }
+        })
+    };
+
+    {
+        let submit = do_submit.clone();
+        save_btn.connect_clicked(move |_| submit());
+    }
+    {
+        let submit = do_submit.clone();
+        entry.connect_activate(move |_| submit());
+    }
+    {
+        let win_weak = window.downgrade();
+        let esc = gtk::EventControllerKey::new();
+        esc.set_propagation_phase(gtk::PropagationPhase::Capture);
+        esc.connect_key_pressed(move |_, key, _, _| {
+            if key == gdk::Key::Escape {
+                if let Some(win) = win_weak.upgrade() {
+                    win.close();
+                }
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+        window.add_controller(esc);
+    }
+
+    window.present();
+    entry.grab_focus();
+    entry.select_region(0, -1);
+    window
+}
+
+pub fn update_friend_name(ui: &FriendsUi, mid: &str, new_name: &str) {
+    if new_name.is_empty() {
+        return;
+    }
+    let updated = {
+        let mut friends = ui.friends.borrow_mut();
+        let Some(friend) = friends.iter_mut().find(|f| f.mid == mid) else {
+            return;
+        };
+        if friend.name == new_name {
+            return;
+        }
+        friend.name = new_name.to_string();
+        friends.clone()
+    };
+    apply_friends(ui, updated);
 }

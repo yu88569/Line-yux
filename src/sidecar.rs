@@ -554,6 +554,10 @@ impl Sidecar {
         self.request("add_friend", Some(json!({ "userid": userid })))
     }
 
+    pub fn rename_friend(&self, mid: &str, name: &str) -> Result<u64> {
+        self.request("rename_friend", Some(json!({ "mid": mid, "name": name })))
+    }
+
     pub fn list_notes(&self, chat_mid: &str, cursor: Option<&str>) -> Result<u64> {
         let mut params = json!({ "chatMid": chat_mid });
         if let Some(c) = cursor.filter(|s| !s.is_empty()) {

@@ -633,5 +633,12 @@
   "cat_err_not_found": "ไม่พบหมวดหมู่นี้",
   "cat_err_builtin_immutable": "ไม่สามารถแก้ไขหรือลบหมวดหมู่เริ่มต้นได้",
   "cat_err_all_visible": "หมวดหมู่ \"รวม\" ต้องแสดงอยู่เสมอ",
-  "settings_chats": "แชท"
+  "settings_chats": "แชท",
+  "save": "บันทึก",
+  "rename_friend": "เปลี่ยนชื่อ",
+  "rename_friend_title": "เปลี่ยนชื่อเพื่อน",
+  "rename_friend_placeholder": "ชื่อที่ต้องการแสดง",
+  "rename_friend_hint": "เว้นว่างแล้วบันทึกเพื่อกลับไปใช้ชื่อเดิม",
+  "friend_renamed": "เปลี่ยนชื่อเป็น {name} แล้ว",
+  "friend_rename_failed": "เปลี่ยนชื่อไม่สำเร็จ: {error}"
 }

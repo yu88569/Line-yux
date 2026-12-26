@@ -188,9 +188,11 @@ pub(super) fn upsert_chat_row(state: &AppState, chat: ChatInfo) {
     if existed {
         let mut promoted = false;
         let mut kind_changed = false;
+        let mut updated_name: Option<String> = None;
         if let Some(cur) = state.chats.borrow_mut().iter_mut().find(|c| c.mid == mid) {
             if !chat.name.is_empty() && chat.name != mid {
                 cur.name = chat.name.clone();
+                updated_name = Some(chat.name.clone());
             }
             if !chat.kind.is_empty() && cur.kind != chat.kind {
                 cur.kind = chat.kind.clone();
@@ -205,6 +207,14 @@ pub(super) fn upsert_chat_row(state: &AppState, chat: ChatInfo) {
             }
             if let Some(path) = chat.avatar_path.clone() {
                 cur.avatar_path = Some(path);
+            }
+        }
+        if let Some(ref name) = updated_name {
+            if state.current_chat.borrow().as_deref() == Some(mid.as_str()) {
+                state.chat_title.set_text(name);
+            }
+            if let Some(ui) = state.friends_ui.borrow().as_ref() {
+                friends::update_friend_name(ui, &mid, name);
             }
         }
         if let Some(label) = state.chat_previews.borrow().get(&mid)
@@ -828,7 +838,13 @@ pub(super) fn set_chat_hidden(state: &AppState, mid: &str, hidden: bool) {
 }
 
 pub(super) fn wire_chat_context_menu(state: &AppState) {
-    for name in ["hide-chat", "mute-chat", "pin-chat", "chat-categories"] {
+    for name in [
+        "hide-chat",
+        "mute-chat",
+        "pin-chat",
+        "chat-categories",
+        "rename-friend",
+    ] {
         let action = gio::SimpleAction::new(name, Some(glib::VariantTy::STRING));
         let s = state.clone();
         action.connect_activate(move |_, target| {
@@ -839,6 +855,7 @@ pub(super) fn wire_chat_context_menu(state: &AppState) {
                 "hide-chat" => set_chat_hidden(&s, mid, true),
                 "mute-chat" => toggle_chat_mute_for(&s, mid),
                 "chat-categories" => categories::open_assign_dialog(&s, mid),
+                "rename-friend" => open_rename_friend_dialog(&s, &s.window, mid),
                 _ => {
                     {
                         let mut config = s.config.borrow_mut();
@@ -933,6 +950,11 @@ fn chat_context_menu(config: &AppConfig, chat: &ChatInfo) -> gio::Menu {
     ] {
         let item = gio::MenuItem::new(Some(&crate::i18n::t(label)), None);
         item.set_action_and_target_value(Some(action), Some(&chat.mid.to_variant()));
+        menu.append_item(&item);
+    }
+    if chat.mid.starts_with('u') {
+        let item = gio::MenuItem::new(Some(&crate::i18n::t("rename_friend")), None);
+        item.set_action_and_target_value(Some("app.rename-friend"), Some(&chat.mid.to_variant()));
         menu.append_item(&item);
     }
     menu
@@ -1032,6 +1054,24 @@ mod preference_tests {
         assert_eq!(
             menu.item_attribute_value(1, "label", None).unwrap().str(),
             Some(crate::i18n::t("unmute_chat").as_str())
+        );
+
+        let dm = chat("u-friend", 20);
+        let dm_menu = chat_context_menu(&cfg, &dm);
+        assert_eq!(dm_menu.n_items(), 5);
+        assert_eq!(
+            dm_menu
+                .item_attribute_value(4, "action", None)
+                .unwrap()
+                .str(),
+            Some("app.rename-friend")
+        );
+        assert_eq!(
+            dm_menu
+                .item_attribute_value(4, "target", None)
+                .unwrap()
+                .str(),
+            Some("u-friend")
         );
     }
 

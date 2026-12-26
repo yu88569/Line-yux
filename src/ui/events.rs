@@ -824,6 +824,16 @@ pub(super) fn handle_event(state: &AppState, ev: ProtocolEvent) {
                     message_share::on_media_prepare_failed(state, *batch_id, error.as_deref());
                     return;
                 }
+                if matches!(pending, Some(Pending::RenameFriend { .. })) {
+                    toast(
+                        state,
+                        &crate::i18n::tf(
+                            "friend_rename_failed",
+                            &[("error", error.as_deref().unwrap_or("request failed"))],
+                        ),
+                    );
+                    return;
+                }
                 if let Some(Pending::ShareSend { batch_id, .. }) = pending.as_ref() {
                     message_share::on_item_send_failed(state, *batch_id, error.as_deref());
                     return;
@@ -866,6 +876,37 @@ pub(super) fn handle_event(state: &AppState, ev: ProtocolEvent) {
                     if let Some(ui) = state.friends_ui.borrow().as_ref() {
                         friends::apply_friends(ui, friends);
                     }
+                }
+                Some(Pending::RenameFriend { mid, name }) => {
+                    let resolved = result
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(if name.is_empty() { &mid } else { &name });
+                    if let Some(ui) = state.friends_ui.borrow().as_ref() {
+                        friends::update_friend_name(ui, &mid, resolved);
+                    }
+                    let existing_pos = {
+                        let mut chats = state.chats.borrow_mut();
+                        if let Some(pos) = chats.iter().position(|c| c.mid == mid) {
+                            chats[pos].name = resolved.to_string();
+                            Some(pos)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(pos) = existing_pos
+                        && let Some(row) = state.chat_list.row_at_index(pos as i32)
+                    {
+                        update_chat_row_name(&row, resolved);
+                    }
+                    if state.current_chat.borrow().as_deref() == Some(mid.as_str()) {
+                        state.chat_title.set_text(resolved);
+                    }
+                    toast(
+                        state,
+                        &crate::i18n::tf("friend_renamed", &[("name", resolved)]),
+                    );
                 }
                 Some(Pending::FetchMessages { chat_mid })
                     if state.current_chat.borrow().as_deref() == Some(chat_mid.as_str()) =>
