@@ -36,6 +36,7 @@ import * as calls from "./calls.ts";
 import { loadCallDeviceId } from "./call_identity.ts";
 import { createOutgoingMedia } from "./outgoing_media.ts";
 import { createMediaCache } from "./media_cache.ts";
+import { cacheFlexImage, extractFlexImageUrls } from "./flex_media.ts";
 import { createStickerService } from "./stickers.ts";
 import { resolveSenderAvatar } from "./sender_avatar.ts";
 import { createCommandService } from "./commands.ts";
@@ -316,6 +317,7 @@ const messageView = createMessageView({
   isStickerAnimMissing: (stickerId) => stickers.isAnimationMissing(stickerId),
   resolveChatEventNames: (messages, th) => resolveChatEventNames(messages, th),
   stickerDir,
+  mediaDir,
 });
 const { previewLang, previewLine, extractFlex, forUiMessages } = messageView;
 
@@ -365,6 +367,7 @@ const outgoingMedia = createOutgoingMedia({
 let chatCache: ChatCache | null = null;
 const msgCache = new Map<string, { at: number; messages: Json[] }>();
 const inFlight = new Map<string, Promise<unknown>>();
+const flexImageInFlight = new Map<string, Promise<string | null>>();
 const contactIndex = new Map<string, ContactInfo>();
 const senderPictureCache = new Map<string, string | null>();
 const senderNameCache = new Map<string, string>();
@@ -1218,6 +1221,10 @@ async function summarizeTalkMessage(
       ? !imagePath
       : contentType === "AUDIO"
       ? true
+      : contentType === "FLEX"
+      ? (flex
+        ? extractFlexImageUrls((flex as Json).contents).length > 0
+        : false)
       : false,
   };
   if (
@@ -1258,6 +1265,7 @@ async function summarizeRawMessage(
     if (contentType === "CHATEVENT") {
       text = formatChatEventText(chatEventFields.chatEvent, previewLang().th);
     }
+    const flex = contentType === "FLEX" ? extractFlex(meta) : null;
     const summarized: Json = {
       reply: incomingReply(
         r,
@@ -1287,7 +1295,7 @@ async function summarizeRawMessage(
       filePath: null,
       stickerId: meta.STKID || null,
       stickerPackageId: meta.STKPKGID || null,
-      flex: contentType === "FLEX" ? extractFlex(meta) : null,
+      flex,
       flexMetadataVersion: contentType === "FLEX"
         ? FLEX_METADATA_VERSION
         : null,
@@ -1297,7 +1305,11 @@ async function summarizeRawMessage(
         : null,
       durationMs: meta.DURATION ? Number(meta.DURATION) : null,
       needsMedia: contentType === "IMAGE" || contentType === "VIDEO" ||
-        contentType === "STICKER" || contentType === "AUDIO",
+        contentType === "STICKER" || contentType === "AUDIO" ||
+        (contentType === "FLEX" &&
+          (flex
+            ? extractFlexImageUrls((flex as Json).contents).length > 0
+            : false)),
     };
     if (
       contentType === "CHATEVENT" && opts?.resolveChatEventNames !== false
@@ -1435,6 +1447,51 @@ async function hydrateMedia(
         return;
       }
 
+      if (ct === "FLEX") {
+        const flex = m.flex && typeof m.flex === "object"
+          ? (m.flex as Json)
+          : null;
+        const urls = extractFlexImageUrls(flex?.contents);
+        await mapPool(urls, 4, async (url) => {
+          if (!client || !stdoutAlive || workGen !== gen || !epochOk()) return;
+          const cached = await cacheFlexImage(url, mediaDir, {
+            existingImage,
+            writeImageFile,
+            inFlight: flexImageInFlight,
+          });
+          if (cached && stdoutAlive && workGen === gen && epochOk()) {
+            if (flex) {
+              const images = flex.images && typeof flex.images === "object"
+                ? (flex.images as Record<string, string>)
+                : {};
+              images[url] = cached;
+              flex.images = images;
+            }
+            const cacheEntry = msgCache.get(chatMid);
+            if (cacheEntry) {
+              const row = cacheEntry.messages.find((x) => String(x.id) === id);
+              if (row?.flex && typeof row.flex === "object") {
+                const rowFlex = row.flex as Json;
+                const rowImages =
+                  rowFlex.images && typeof rowFlex.images === "object"
+                    ? (rowFlex.images as Record<string, string>)
+                    : {};
+                rowImages[url] = cached;
+                rowFlex.images = rowImages;
+              }
+            }
+            emitEvent("flex_image_ready", { url, path: cached });
+          }
+        });
+        m.needsMedia = false;
+        const cacheEntry = msgCache.get(chatMid);
+        if (cacheEntry) {
+          const row = cacheEntry.messages.find((x) => String(x.id) === id);
+          if (row) row.needsMedia = false;
+        }
+        return;
+      }
+
       if (ct === "VIDEO") {
         const existingMp4 = await existingFile(mediaDest(id, "mp4"));
         if (existingMp4) {
@@ -1554,9 +1611,11 @@ async function hydrateMedia(
       }
     } catch (e) {
       console.error("[hydrateMedia worker]", e);
-      try {
-        failOne(String(m.id));
-      } catch { /* ignore */ }
+      if (normType(m.contentType) !== "FLEX") {
+        try {
+          failOne(String(m.id));
+        } catch { /* ignore */ }
+      }
     }
   };
 
@@ -1826,7 +1885,7 @@ async function hydrateLiveMedia(
   const ct = normType(message.contentType);
   if (!id) return;
 
-  if (ct === "STICKER" || ct === "AUDIO" || ct === "FILE") {
+  if (ct === "STICKER" || ct === "AUDIO" || ct === "FILE" || ct === "FLEX") {
     await hydrateMedia([message], chatMid, { isolated: true });
     return;
   }

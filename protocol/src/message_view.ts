@@ -2,6 +2,7 @@ import { type ChatEventInfo, formatChatEventText } from "./chat_events.ts";
 import { parseLocation } from "./locations.ts";
 import { isMediaType } from "./messages.ts";
 import { attachmentName } from "./file_metadata.ts";
+import { extractFlexImageUrls, flexImageCachePath } from "./flex_media.ts";
 import { join } from "@std/path";
 
 type Json = Record<string, unknown>;
@@ -26,6 +27,7 @@ export type MessageViewRuntime = {
   isStickerAnimMissing?: (stickerId: string) => Promise<boolean>;
   resolveChatEventNames?: (messages: Json[], th: boolean) => Promise<void>;
   stickerDir: string;
+  mediaDir?: string;
 };
 
 export function createMessageView(runtime: MessageViewRuntime) {
@@ -40,6 +42,7 @@ export function createMessageView(runtime: MessageViewRuntime) {
     isStickerAnimMissing = () => Promise.resolve(false),
     resolveChatEventNames,
     stickerDir,
+    mediaDir,
   } = runtime;
 
   function previewBody(msg: Json): string {
@@ -189,6 +192,7 @@ export function createMessageView(runtime: MessageViewRuntime) {
       let imagePath: string | null = (m.imagePath as string) || null;
       let audioPath: string | null = (m.audioPath as string) || null;
       let needsMedia = isMediaType(ct) && !imagePath && !audioPath;
+      let flex = m.flex;
 
       if (ct === "STICKER") {
         const stkId = String(m.stickerId || "");
@@ -239,9 +243,31 @@ export function createMessageView(runtime: MessageViewRuntime) {
       } else if (ct === "FILE") {
         // Filename-only bubble; download is on demand / background, not a preview.
         needsMedia = false;
+      } else if (ct === "FLEX") {
+        if (m.flex && typeof m.flex === "object") {
+          const flexObj = m.flex as Json;
+          const urls = extractFlexImageUrls(flexObj.contents);
+          if (urls.length > 0 && mediaDir) {
+            const images: Record<string, string> = {};
+            await Promise.all(urls.map(async (url) => {
+              const hit = await existingImage(
+                await flexImageCachePath(mediaDir, url),
+              );
+              if (hit) images[url] = hit;
+            }));
+            flex = { ...flexObj, images };
+            needsMedia = urls.some((u) => !images[u]);
+          } else {
+            needsMedia = false;
+          }
+        } else {
+          needsMedia = false;
+        }
       }
 
-      return { ...m, imagePath, audioPath, needsMedia };
+      return flex !== m.flex
+        ? { ...m, flex, imagePath, audioPath, needsMedia }
+        : { ...m, imagePath, audioPath, needsMedia };
     }));
     if (resolveChatEventNames) {
       await resolveChatEventNames(out, previewLang().th);
