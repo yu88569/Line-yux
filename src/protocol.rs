@@ -75,7 +75,7 @@ pub struct FlexInfo {
     pub texts: Vec<String>,
     #[serde(default)]
     pub actions: Vec<FlexAction>,
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     pub images: std::collections::BTreeMap<String, String>,
 }
 

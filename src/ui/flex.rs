@@ -129,7 +129,15 @@ pub(super) fn render(
         320
     };
     let mut budget = 1500;
-    render_node(&node, &activate, &on_image, avail_width, 0, &mut budget)
+    render_node(
+        &node,
+        &activate,
+        &on_image,
+        avail_width,
+        false,
+        0,
+        &mut budget,
+    )
 }
 
 fn render_node(
@@ -137,6 +145,7 @@ fn render_node(
     activate: &Activate,
     on_image: &ImageAttach,
     avail_width: i32,
+    in_flex_slot: bool,
     depth: usize,
     budget: &mut usize,
 ) -> Option<gtk::Widget> {
@@ -191,6 +200,7 @@ fn render_node(
                         activate,
                         on_image,
                         section_avail,
+                        false,
                         depth + 1,
                         budget,
                     ) {
@@ -216,9 +226,15 @@ fn render_node(
                 } else {
                     avail_width
                 };
-                if let Some(widget) =
-                    render_node(child, activate, on_image, child_avail, depth + 1, budget)
-                {
+                if let Some(widget) = render_node(
+                    child,
+                    activate,
+                    on_image,
+                    child_avail,
+                    false,
+                    depth + 1,
+                    budget,
+                ) {
                     row.append(&widget);
                 }
             }
@@ -297,20 +313,26 @@ fn render_node(
                 let pad_all = length(&node.padding_all).unwrap_or(0);
                 let pad_h = length(&node.padding_start).unwrap_or(pad_all)
                     + length(&node.padding_end).unwrap_or(pad_all);
-                let (w, is_full) = image_width(&node.size, (avail_width - pad_h).max(40));
+                let (w, is_full) = image_width(&node.size, (avail_width - pad_h).max(16));
                 let h = ((w as f64) / ratio).round() as i32;
                 (w, h.clamp(16, 600), is_full)
             };
+            let shrinkable = is_full || (in_flex_slot && node.kind == Kind::Image);
             let stack = gtk::Stack::new();
+            stack.set_hhomogeneous(false);
+            stack.set_vhomogeneous(false);
             stack.set_overflow(gtk::Overflow::Hidden);
             stack.set_hexpand(true);
             stack.set_vexpand(true);
             let placeholder = gtk::Image::from_icon_name("image-x-generic-symbolic");
-            placeholder.set_pixel_size(if node.kind == Kind::Icon {
-                target_h.min(18)
-            } else {
-                32
-            });
+            placeholder.set_pixel_size(
+                target_w
+                    .min(target_h)
+                    .min(if node.kind == Kind::Icon { 18 } else { 32 })
+                    .max(1),
+            );
+            placeholder.set_halign(gtk::Align::Center);
+            placeholder.set_valign(gtk::Align::Center);
             placeholder.set_opacity(0.35);
             let picture = gtk::Picture::new();
             picture.set_can_shrink(true);
@@ -341,7 +363,7 @@ fn render_node(
                 use glib::subclass::types::ObjectSubclassIsExt;
                 manager.imp().width.set(target_w);
                 manager.imp().height.set(target_h);
-                manager.imp().is_full.set(is_full);
+                manager.imp().is_full.set(shrinkable);
             }
             container.set_layout_manager(Some(manager));
             container.append(&stack);
@@ -351,7 +373,7 @@ fn render_node(
                 container.set_vexpand(false);
                 container.set_halign(gtk::Align::Center);
                 container.set_valign(gtk::Align::Center);
-            } else if is_full {
+            } else if shrinkable {
                 container.set_hexpand(true);
                 container.set_halign(gtk::Align::Fill);
                 container.set_size_request(-1, target_h);
@@ -402,7 +424,7 @@ fn render_node(
                         }
                     })
                     .sum();
-                let remaining = (inner_width - fixed_sum - total_spacing).max(40);
+                let remaining = (inner_width - fixed_sum - total_spacing).max(16);
                 let total_flex: i32 = node.contents.iter().map(child_weight).sum::<i32>().max(1);
                 let mut weights = Vec::new();
                 for child in &node.contents {
@@ -412,13 +434,19 @@ fn render_node(
                     } else if w > 0 {
                         ((remaining as f64) * (w as f64) / (total_flex as f64))
                             .round()
-                            .clamp(40.0, inner_width as f64) as i32
+                            .clamp(16.0, inner_width as f64) as i32
                     } else {
                         inner_width
                     };
-                    if let Some(widget) =
-                        render_node(child, activate, on_image, child_avail, depth + 1, budget)
-                    {
+                    if let Some(widget) = render_node(
+                        child,
+                        activate,
+                        on_image,
+                        child_avail,
+                        w > 0,
+                        depth + 1,
+                        budget,
+                    ) {
                         if let Some(margin) = length(&child.margin) {
                             widget.set_margin_top(0);
                             widget.set_margin_start(margin);
@@ -449,9 +477,15 @@ fn render_node(
                     column.append(&gtk::Label::new(Some(&node.text)));
                 }
                 for child in &node.contents {
-                    if let Some(widget) =
-                        render_node(child, activate, on_image, inner_width, depth + 1, budget)
-                    {
+                    if let Some(widget) = render_node(
+                        child,
+                        activate,
+                        on_image,
+                        inner_width,
+                        false,
+                        depth + 1,
+                        budget,
+                    ) {
                         match node.align_items.as_str() {
                             "center" => widget.set_halign(gtk::Align::Center),
                             "flex-end" => widget.set_halign(gtk::Align::End),
@@ -564,7 +598,7 @@ fn icon_size(value: &str) -> i32 {
 }
 
 fn image_width(value: &str, avail_width: i32) -> (i32, bool) {
-    let max_w = avail_width.max(40);
+    let max_w = avail_width.max(16);
     match value {
         "full" => (max_w, true),
         "xxs" => (40.min(max_w), false),

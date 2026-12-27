@@ -55,7 +55,8 @@ fn resolves_icon_sizes() {
 #[test]
 fn resolves_image_widths() {
     assert_eq!(image_width("full", 320), (320, true));
-    assert_eq!(image_width("full", 20), (40, true));
+    assert_eq!(image_width("full", 20), (20, true));
+    assert_eq!(image_width("full", 8), (16, true));
     assert_eq!(image_width("xxs", 320), (40, false));
     assert_eq!(image_width("md", 320), (100, false));
     assert_eq!(image_width("5xl", 320), (220, false));

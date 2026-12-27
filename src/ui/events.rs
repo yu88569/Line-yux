@@ -501,10 +501,13 @@ pub(super) fn handle_event(state: &AppState, ev: ProtocolEvent) {
             if url.is_empty() || path.is_empty() || !std::path::Path::new(&path).exists() {
                 return;
             }
-            state
-                .flex_image_paths
-                .borrow_mut()
-                .insert(url.clone(), path.clone());
+            {
+                let mut paths = state.flex_image_paths.borrow_mut();
+                if paths.len() >= 1024 && !paths.contains_key(&url) {
+                    paths.clear();
+                }
+                paths.insert(url.clone(), path.clone());
+            }
             let slots = state.flex_image_slots.borrow_mut().remove(&url);
             for (weak, max_px) in slots.unwrap_or_default() {
                 if let Some(picture) = weak.upgrade() {
@@ -944,6 +947,7 @@ pub(super) fn handle_event(state: &AppState, ev: ProtocolEvent) {
                             apply_messages(state, messages);
                         }
                     } else {
+                        hydrate_flex_images_from_messages(state, &messages);
                         mark_chat_read(state, &chat_mid);
                         clear_unread_badge(state, &chat_mid);
                         *state.opening_unread.borrow_mut() = None;
@@ -961,6 +965,8 @@ pub(super) fn handle_event(state: &AppState, ev: ProtocolEvent) {
                             .unwrap_or_default();
                         if !same_message_list(state, &chat_mid, &messages) {
                             apply_messages_preserving_scroll(state, messages);
+                        } else {
+                            hydrate_flex_images_from_messages(state, &messages);
                         }
                     }
                 }
@@ -1196,6 +1202,32 @@ pub(super) fn handle_event(state: &AppState, ev: ProtocolEvent) {
 }
 
 const MAX_SIDECAR_RECOVERY_ATTEMPTS: u8 = 3;
+
+fn hydrate_flex_images_from_messages(state: &AppState, messages: &[MessageInfo]) {
+    for message in messages {
+        let Some(flex) = message.flex.as_ref() else {
+            continue;
+        };
+        for (url, path) in &flex.images {
+            if url.is_empty() || path.is_empty() || !std::path::Path::new(path).exists() {
+                continue;
+            }
+            {
+                let mut paths = state.flex_image_paths.borrow_mut();
+                if paths.len() >= 1024 && !paths.contains_key(url) {
+                    paths.clear();
+                }
+                paths.insert(url.clone(), path.clone());
+            }
+            let slots = state.flex_image_slots.borrow_mut().remove(url);
+            for (weak, max_px) in slots.unwrap_or_default() {
+                if let Some(picture) = weak.upgrade() {
+                    attach_texture_async(picture, path.clone(), max_px);
+                }
+            }
+        }
+    }
+}
 
 pub(super) fn schedule_sidecar_recovery(state: &AppState) {
     let attempt = {

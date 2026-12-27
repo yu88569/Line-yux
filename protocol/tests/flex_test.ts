@@ -225,6 +225,12 @@ Deno.test("isAllowedFlexImageUrl accepts HTTPS CDN URLs and rejects unsafe schem
     "https://0177.0.0.1/octal.png",
     "https://127.1/short.png",
     "https://0x08080808/hex-public.png",
+    "https://router/a.png",
+    "https://metadata/computeMetadata/v1/",
+    "https://cdn.example.com:8443/hero.png",
+    "https://user:pass@cdn.example.com/hero.png",
+    "https://0x08080808\\a.png",
+    "https://\t0x08080808/a.png",
   ];
   for (const url of disallowed) {
     assertEquals(
@@ -306,6 +312,10 @@ Deno.test("cacheFlexImage downloads PNG and octet-stream JPEG, reuses cache, and
     const redirectBlockedUrl = "https://cdn.example.com/redirect-ssrf.png";
     const redirectSafeUrl = "https://cdn.example.com/redirect-safe.png";
     const redirectTargetUrl = "https://img.example.com/final.png";
+    const dnsPrivateUrl = "https://rebind-v4.example.com/a.png";
+    const dnsPrivateV6Url = "https://rebind-v6.example.com/a.png";
+    const dnsMappedV6Url = "https://rebind-mapped.example.com/a.png";
+    const tinyTruncatedUrl = "https://cdn.example.com/truncated.png";
 
     const fetchedUrls: string[] = [];
     const fetchFn: typeof fetch = (input) => {
@@ -379,13 +389,35 @@ Deno.test("cacheFlexImage downloads PNG and octet-stream JPEG, reuses cache, and
           }),
         );
       }
+      if (target === tinyTruncatedUrl) {
+        return Promise.resolve(
+          new Response(TINY_PNG.slice(0, 16), {
+            status: 200,
+            headers: { "content-type": "image/png" },
+          }),
+        );
+      }
       return Promise.resolve(new Response(null, { status: 404 }));
+    };
+
+    const resolveDns = (host: string, recordType: "A" | "AAAA") => {
+      if (host === "rebind-v4.example.com" && recordType === "A") {
+        return Promise.resolve(["127.0.0.1"]);
+      }
+      if (host === "rebind-v6.example.com" && recordType === "AAAA") {
+        return Promise.resolve(["fe80::1"]);
+      }
+      if (host === "rebind-mapped.example.com" && recordType === "AAAA") {
+        return Promise.resolve(["::ffff:127.0.0.1"]);
+      }
+      return Promise.resolve(recordType === "A" ? ["93.184.216.34"] : []);
     };
 
     const runtime = {
       existingImage: cache.existingImage,
       writeImageFile: cache.writeImageFile,
       fetchFn,
+      resolveDns,
       inFlight,
     };
 
@@ -432,6 +464,15 @@ Deno.test("cacheFlexImage downloads PNG and octet-stream JPEG, reuses cache, and
       safeRedirectPath,
       await flexImageCachePath(dir, redirectSafeUrl),
     );
+
+    // 7. Blocks DNS-to-private IPv4, IPv6, and IPv4-mapped IPv6 before fetching.
+    for (const blocked of [dnsPrivateUrl, dnsPrivateV6Url, dnsMappedV6Url]) {
+      assertEquals(await cacheFlexImage(blocked, dir, runtime), null);
+      assertEquals(fetchedUrls.includes(blocked), false);
+    }
+
+    // 8. Rejects truncated 16-byte PNG payloads (< 33 bytes).
+    assertEquals(await cacheFlexImage(tinyTruncatedUrl, dir, runtime), null);
   } finally {
     await Deno.remove(dir, { recursive: true });
   }

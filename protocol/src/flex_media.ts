@@ -11,23 +11,14 @@ export type FlexImageCacheRuntime = {
   existingImage: (path: string) => Promise<string | null>;
   writeImageFile: (dest: string, buf: Uint8Array) => Promise<string | null>;
   fetchFn?: typeof fetch;
+  resolveDns?: (host: string, recordType: "A" | "AAAA") => Promise<string[]>;
   inFlight?: Map<string, Promise<string | null>>;
   maxBytes?: number;
   timeoutMs?: number;
   allowUrl?: (url: string) => boolean;
 };
 
-function extractRawHost(raw: string): string | null {
-  const match = /^https:\/\/([^/?#]+)/i.exec(raw.trim());
-  if (!match) return null;
-  let authority = match[1];
-  const at = authority.lastIndexOf("@");
-  if (at >= 0) authority = authority.slice(at + 1);
-  if (authority.startsWith("[")) return authority;
-  const colon = authority.indexOf(":");
-  if (colon >= 0) authority = authority.slice(0, colon);
-  return authority.toLowerCase().replace(/\.+$/, "");
-}
+const MIN_IMAGE_BYTES = 33;
 
 function isNumericOrEncodedIpParts(parts: string[]): boolean {
   return parts.length > 0 &&
@@ -60,7 +51,68 @@ function isDisallowedIpv4(host: string): boolean {
   );
 }
 
+function expandIpv6(ip: string): number[] | null {
+  const normalized = ip.toLowerCase().split("%")[0];
+  let work = normalized;
+  const lastColon = work.lastIndexOf(":");
+  if (lastColon >= 0 && work.slice(lastColon + 1).includes(".")) {
+    const v4Parts = work.slice(lastColon + 1).split(".");
+    if (v4Parts.length !== 4) return null;
+    const nums = v4Parts.map((p) => Number(p));
+    if (nums.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
+    const hi = ((nums[0] << 8) | nums[1]).toString(16);
+    const lo = ((nums[2] << 8) | nums[3]).toString(16);
+    work = `${work.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+  const halves = work.split("::");
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(":") : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(":") : [];
+  const missing = 8 - (left.length + right.length);
+  if (halves.length === 1 && missing !== 0) return null;
+  if (halves.length === 2 && missing < 1) return null;
+  const groups = [
+    ...left,
+    ...Array.from({ length: Math.max(0, missing) }, () => "0"),
+    ...right,
+  ];
+  if (groups.length !== 8) return null;
+  const words: number[] = [];
+  for (const g of groups) {
+    if (!/^[0-9a-f]{1,4}$/.test(g)) return null;
+    words.push(parseInt(g, 16));
+  }
+  return words;
+}
+
+export function isDisallowedIpv6(ip: string): boolean {
+  const words = expandIpv6(ip);
+  if (!words) return true;
+  const allZeroPrefix = words.slice(0, 7).every((w) => w === 0);
+  // :: (unspecified) and ::1 (loopback)
+  if (allZeroPrefix && (words[7] === 0 || words[7] === 1)) return true;
+  // IPv4-mapped ::ffff:0:0/96
+  if (
+    words[0] === 0 && words[1] === 0 && words[2] === 0 &&
+    words[3] === 0 && words[4] === 0 && words[5] === 0xffff
+  ) {
+    const a = words[6] >> 8;
+    const b = words[6] & 0xff;
+    const c = words[7] >> 8;
+    const d = words[7] & 0xff;
+    return isDisallowedIpv4(`${a}.${b}.${c}.${d}`);
+  }
+  const first = words[0];
+  // fc00::/7 (ULA), fe80::/10 (link-local), fec0::/10 (site-local), ff00::/8 (multicast)
+  if ((first & 0xfe00) === 0xfc00) return true;
+  if ((first & 0xffc0) === 0xfe80) return true;
+  if ((first & 0xffc0) === 0xfec0) return true;
+  if ((first & 0xff00) === 0xff00) return true;
+  return false;
+}
+
 export function isAllowedFlexImageUrl(raw: string): boolean {
+  if (/[\t\r\n\\]/.test(raw)) return false;
   let url: URL;
   try {
     url = new URL(raw);
@@ -68,9 +120,11 @@ export function isAllowedFlexImageUrl(raw: string): boolean {
     return false;
   }
   if (url.protocol !== "https:") return false;
+  if (url.username !== "" || url.password !== "") return false;
+  if (url.port !== "" && url.port !== "443") return false;
 
   const host = url.hostname.toLowerCase().replace(/\.+$/, "");
-  if (!host) return false;
+  if (!host || !host.includes(".")) return false;
   if (
     host === "localhost" ||
     host.endsWith(".localhost") ||
@@ -83,13 +137,9 @@ export function isAllowedFlexImageUrl(raw: string): boolean {
     return false;
   }
 
-  const rawHost = extractRawHost(raw);
-  if (rawHost) {
-    if (
-      rawHost.includes(":") || rawHost.startsWith("[") || rawHost.endsWith("]")
-    ) {
-      return false;
-    }
+  const rawMatch = /^https:\/\/([^/?#:]+)/i.exec(raw.trim());
+  if (rawMatch) {
+    const rawHost = rawMatch[1].toLowerCase().replace(/\.+$/, "");
     const rawParts = rawHost.split(".");
     if (isNumericOrEncodedIpParts(rawParts)) {
       if (rawParts.length !== 4) return false;
@@ -102,6 +152,33 @@ export function isAllowedFlexImageUrl(raw: string): boolean {
   }
 
   if (isDisallowedIpv4(host)) return false;
+  return true;
+}
+
+async function resolvePublicHost(
+  rawUrl: string,
+  resolveDns: (host: string, recordType: "A" | "AAAA") => Promise<string[]>,
+): Promise<boolean> {
+  let host: string;
+  try {
+    host = new URL(rawUrl).hostname.toLowerCase().replace(/\.+$/, "");
+  } catch {
+    return false;
+  }
+  if (isNumericOrEncodedIpParts(host.split("."))) {
+    return !isDisallowedIpv4(host);
+  }
+  const [v4, v6] = await Promise.all([
+    resolveDns(host, "A").catch(() => [] as string[]),
+    resolveDns(host, "AAAA").catch(() => [] as string[]),
+  ]);
+  if (v4.length === 0 && v6.length === 0) return false;
+  for (const ip of v4) {
+    if (isDisallowedIpv4(ip)) return false;
+  }
+  for (const ip of v6) {
+    if (isDisallowedIpv6(ip)) return false;
+  }
   return true;
 }
 
@@ -226,6 +303,9 @@ export async function cacheFlexImage(
   if (existingTask) return await existingTask;
 
   const fetchFn = runtime.fetchFn ?? fetch;
+  const resolveDns = runtime.resolveDns ??
+    ((host: string, recordType: "A" | "AAAA") =>
+      Deno.resolveDns(host, recordType));
   const maxBytes = runtime.maxBytes ?? DEFAULT_MAX_BYTES;
   const timeoutMs = runtime.timeoutMs ?? DEFAULT_TIMEOUT_MS;
 
@@ -236,6 +316,9 @@ export async function cacheFlexImage(
       let currentUrl = url;
       let res: Response | null = null;
       for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+        if (!(await resolvePublicHost(currentUrl, resolveDns))) {
+          return null;
+        }
         res = await fetchFn(currentUrl, {
           redirect: "manual",
           signal: controller.signal,
@@ -281,7 +364,7 @@ export async function cacheFlexImage(
       }
 
       const buf = await readBoundedBody(res, maxBytes);
-      if (!buf) return null;
+      if (!buf || buf.byteLength < MIN_IMAGE_BYTES) return null;
       return await runtime.writeImageFile(dest, buf);
     } catch (e) {
       console.error("[cacheFlexImage]", url, e);

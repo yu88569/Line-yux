@@ -1422,6 +1422,9 @@ pub(super) fn append_flex_card(
             let mut paths = state.flex_image_paths.borrow_mut();
             for (url, path) in &flex.images {
                 if !url.is_empty() && !path.is_empty() && std::path::Path::new(path).exists() {
+                    if paths.len() >= 1024 && !paths.contains_key(url) {
+                        paths.clear();
+                    }
                     paths.insert(url.clone(), path.clone());
                 }
             }

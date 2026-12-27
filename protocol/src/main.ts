@@ -1459,7 +1459,7 @@ async function hydrateMedia(
             writeImageFile,
             inFlight: flexImageInFlight,
           });
-          if (cached && stdoutAlive && workGen === gen && epochOk()) {
+          if (cached && stdoutAlive && workGen === gen) {
             if (flex) {
               const images = flex.images && typeof flex.images === "object"
                 ? (flex.images as Record<string, string>)
