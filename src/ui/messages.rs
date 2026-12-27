@@ -1418,14 +1418,47 @@ pub(super) fn append_flex_card(
     flex: &crate::protocol::FlexInfo,
 ) {
     if let Some(contents) = &flex.contents {
-        let state = state.clone();
+        {
+            let mut paths = state.flex_image_paths.borrow_mut();
+            for (url, path) in &flex.images {
+                if !url.is_empty() && !path.is_empty() && std::path::Path::new(path).exists() {
+                    paths.insert(url.clone(), path.clone());
+                }
+            }
+        }
+        let state_action = state.clone();
         let msg_id = msg.id.clone();
         let chat = state.current_chat.borrow().clone().unwrap_or_default();
+        let state_img = state.clone();
+        let flex_images = flex.images.clone();
+        let on_image: super::flex::ImageAttach = std::rc::Rc::new(move |url, picture, max_px| {
+            let existing = flex_images
+                .get(url)
+                .filter(|p| !p.is_empty() && std::path::Path::new(p).exists())
+                .cloned()
+                .or_else(|| {
+                    state_img
+                        .flex_image_paths
+                        .borrow()
+                        .get(url)
+                        .filter(|p| !p.is_empty() && std::path::Path::new(p).exists())
+                        .cloned()
+                });
+            if let Some(path) = existing {
+                attach_texture_async(picture, path, max_px);
+            } else {
+                let mut slots = state_img.flex_image_slots.borrow_mut();
+                let list = slots.entry(url.to_string()).or_default();
+                list.retain(|(w, _)| w.upgrade().is_some());
+                list.push((picture.downgrade(), max_px));
+            }
+        });
         if let Some(card) = super::flex::render(
             contents,
             std::rc::Rc::new(move |action| {
-                handle_flex_action(&state, &chat, &msg_id, &action);
+                handle_flex_action(&state_action, &chat, &msg_id, &action);
             }),
+            on_image,
         ) {
             bubble.add_css_class("line-bubble-flex");
             bubble.append(&card);
@@ -1577,6 +1610,7 @@ pub(super) fn clear_messages(state: &AppState) {
     state.sender_avatars.borrow_mut().clear_rows();
     state.media_slots.borrow_mut().clear();
     state.media_msgs.borrow_mut().clear();
+    state.flex_image_slots.borrow_mut().clear();
     state.share_row_checks.borrow_mut().clear();
     state.chat_media.borrow_mut().clear();
     state.receipt_slots.borrow_mut().clear();

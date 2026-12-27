@@ -5,6 +5,7 @@ use serde_json::Value;
 use std::rc::Rc;
 
 type Activate = Rc<dyn Fn(FlexAction)>;
+pub(super) type ImageAttach = Rc<dyn Fn(&str, gtk::Picture, i32)>;
 
 #[derive(Clone, Copy, Default, Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
@@ -64,6 +65,9 @@ struct Node {
     width: String,
     height: String,
     style: String,
+    url: String,
+    aspect_ratio: String,
+    aspect_mode: String,
     action: Option<Action>,
 }
 
@@ -110,18 +114,29 @@ impl Action {
     }
 }
 
-pub(super) fn render(contents: &Value, activate: Activate) -> Option<gtk::Widget> {
+pub(super) fn render(
+    contents: &Value,
+    activate: Activate,
+    on_image: ImageAttach,
+) -> Option<gtk::Widget> {
     let node: Node = serde_json::from_value(contents.clone()).ok()?;
     if !matches!(node.kind, Kind::Bubble | Kind::Carousel | Kind::Box) {
         return None;
     }
+    let avail_width = if node.kind == Kind::Bubble {
+        bubble_width(&node.size)
+    } else {
+        320
+    };
     let mut budget = 1500;
-    render_node(&node, &activate, 0, &mut budget)
+    render_node(&node, &activate, &on_image, avail_width, 0, &mut budget)
 }
 
 fn render_node(
     node: &Node,
     activate: &Activate,
+    on_image: &ImageAttach,
+    avail_width: i32,
     depth: usize,
     budget: &mut usize,
 ) -> Option<gtk::Widget> {
@@ -131,8 +146,9 @@ fn render_node(
     *budget -= 1;
     let widget: gtk::Widget = match node.kind {
         Kind::Bubble => {
+            let card_width = bubble_width(&node.size);
             let card = gtk::Box::new(gtk::Orientation::Vertical, 0);
-            card.set_size_request(bubble_width(&node.size), -1);
+            card.set_size_request(card_width, -1);
             card.set_halign(gtk::Align::Start);
             card.set_valign(gtk::Align::Start);
             card.set_overflow(gtk::Overflow::Hidden);
@@ -140,11 +156,11 @@ fn render_node(
                 &card,
                 "background-color: #ffffff; color: #253c3b; border-radius: 16px; font-size: 16px;",
             );
-            for (section, section_style) in [
-                (&node.header, &node.styles.header),
-                (&node.hero, &node.styles.hero),
-                (&node.body, &node.styles.body),
-                (&node.footer, &node.styles.footer),
+            for (is_hero, section, section_style) in [
+                (false, &node.header, &node.styles.header),
+                (true, &node.hero, &node.styles.hero),
+                (false, &node.body, &node.styles.body),
+                (false, &node.footer, &node.styles.footer),
             ] {
                 if let Some(section) = section {
                     if section_style.separator {
@@ -157,12 +173,28 @@ fn render_node(
                         }
                         card.append(&separator);
                     }
-                    if let Some(child) = render_node(section, activate, depth + 1, budget) {
-                        let padding = if section.padding_all.is_empty() {
-                            "padding: 20px;"
-                        } else {
-                            ""
-                        };
+                    let default_pad =
+                        !(is_hero && section.kind == Kind::Image) && section.padding_all.is_empty();
+                    let default_left = if default_pad && section.padding_start.is_empty() {
+                        20
+                    } else {
+                        0
+                    };
+                    let default_right = if default_pad && section.padding_end.is_empty() {
+                        20
+                    } else {
+                        0
+                    };
+                    let section_avail = (card_width - default_left - default_right).max(40);
+                    if let Some(child) = render_node(
+                        section,
+                        activate,
+                        on_image,
+                        section_avail,
+                        depth + 1,
+                        budget,
+                    ) {
+                        let padding = if default_pad { "padding: 20px;" } else { "" };
                         let background = color(&section_style.background_color)
                             .map(|c| format!("background-color: {c};"))
                             .unwrap_or_default();
@@ -179,7 +211,14 @@ fn render_node(
         Kind::Carousel => {
             let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
             for child in &node.contents {
-                if let Some(widget) = render_node(child, activate, depth + 1, budget) {
+                let child_avail = if child.kind == Kind::Bubble {
+                    bubble_width(&child.size)
+                } else {
+                    avail_width
+                };
+                if let Some(widget) =
+                    render_node(child, activate, on_image, child_avail, depth + 1, budget)
+                {
                     row.append(&widget);
                 }
             }
@@ -249,18 +288,137 @@ fn render_node(
             space.upcast()
         }
         Kind::Image | Kind::Icon => {
+            let ratio = parse_aspect_ratio(&node.aspect_ratio);
+            let (target_w, target_h, is_full) = if node.kind == Kind::Icon {
+                let h = icon_size(&node.size).clamp(8, 128);
+                let w = ((h as f64) * ratio).round() as i32;
+                (w.clamp(8, 128), h, false)
+            } else {
+                let pad_all = length(&node.padding_all).unwrap_or(0);
+                let pad_h = length(&node.padding_start).unwrap_or(pad_all)
+                    + length(&node.padding_end).unwrap_or(pad_all);
+                let (w, is_full) = image_width(&node.size, (avail_width - pad_h).max(40));
+                let h = ((w as f64) / ratio).round() as i32;
+                (w, h.clamp(16, 600), is_full)
+            };
+            let stack = gtk::Stack::new();
+            stack.set_overflow(gtk::Overflow::Hidden);
+            stack.set_hexpand(true);
+            stack.set_vexpand(true);
             let placeholder = gtk::Image::from_icon_name("image-x-generic-symbolic");
-            placeholder.set_pixel_size(if node.kind == Kind::Icon { 20 } else { 48 });
-            placeholder.set_tooltip_text(Some("Image"));
-            placeholder.upcast()
+            placeholder.set_pixel_size(if node.kind == Kind::Icon {
+                target_h.min(18)
+            } else {
+                32
+            });
+            placeholder.set_opacity(0.35);
+            let picture = gtk::Picture::new();
+            picture.set_can_shrink(true);
+            picture.set_hexpand(true);
+            picture.set_vexpand(true);
+            picture.set_content_fit(if node.kind == Kind::Image && node.aspect_mode == "cover" {
+                gtk::ContentFit::Cover
+            } else {
+                gtk::ContentFit::Contain
+            });
+            stack.add_named(&placeholder, Some("placeholder"));
+            stack.add_named(&picture, Some("image"));
+            stack.set_visible_child_name("placeholder");
+            {
+                let stack_weak = stack.downgrade();
+                picture.connect_paintable_notify(move |pic| {
+                    if pic.paintable().is_some()
+                        && let Some(stack) = stack_weak.upgrade()
+                    {
+                        stack.set_visible_child_name("image");
+                    }
+                });
+            }
+            let container = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            container.set_overflow(gtk::Overflow::Hidden);
+            let manager: FlexMediaLayout = glib::Object::new();
+            {
+                use glib::subclass::types::ObjectSubclassIsExt;
+                manager.imp().width.set(target_w);
+                manager.imp().height.set(target_h);
+                manager.imp().is_full.set(is_full);
+            }
+            container.set_layout_manager(Some(manager));
+            container.append(&stack);
+            if node.kind == Kind::Icon {
+                container.set_size_request(target_w, target_h);
+                container.set_hexpand(false);
+                container.set_vexpand(false);
+                container.set_halign(gtk::Align::Center);
+                container.set_valign(gtk::Align::Center);
+            } else if is_full {
+                container.set_hexpand(true);
+                container.set_halign(gtk::Align::Fill);
+                container.set_size_request(-1, target_h);
+            } else {
+                container.set_size_request(target_w, target_h);
+                container.set_hexpand(false);
+                container.set_halign(match node.align.as_str() {
+                    "start" => gtk::Align::Start,
+                    "end" => gtk::Align::End,
+                    _ => gtk::Align::Center,
+                });
+            }
+            if !node.url.is_empty() {
+                let max_px = (target_w.max(target_h) * 2).clamp(64, 1024);
+                on_image(&node.url, picture, max_px);
+            }
+            container.upcast()
         }
         Kind::Box | Kind::Unknown => {
+            let box_width = length(&node.width).unwrap_or(avail_width);
+            let pad_all = length(&node.padding_all).unwrap_or(0);
+            let pad_start = length(&node.padding_start).unwrap_or(pad_all);
+            let pad_end = length(&node.padding_end).unwrap_or(pad_all);
+            let inner_width = (box_width - pad_start - pad_end).max(40);
             let horizontal = matches!(node.layout.as_str(), "horizontal" | "baseline");
             if horizontal {
                 let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+                let child_weight = |c: &Node| -> i32 {
+                    if c.kind == Kind::Icon || !c.width.is_empty() {
+                        0
+                    } else {
+                        c.flex.unwrap_or(1).clamp(0, 100)
+                    }
+                };
+                let spacing_px = length(&node.spacing).unwrap_or(0);
+                let total_spacing = spacing_px * (node.contents.len() as i32 - 1).max(0);
+                let fixed_sum: i32 = node
+                    .contents
+                    .iter()
+                    .map(|c| {
+                        if c.kind == Kind::Icon {
+                            let h = icon_size(&c.size).clamp(8, 128);
+                            ((h as f64) * parse_aspect_ratio(&c.aspect_ratio))
+                                .round()
+                                .clamp(8.0, 128.0) as i32
+                        } else {
+                            length(&c.width).unwrap_or_default()
+                        }
+                    })
+                    .sum();
+                let remaining = (inner_width - fixed_sum - total_spacing).max(40);
+                let total_flex: i32 = node.contents.iter().map(child_weight).sum::<i32>().max(1);
                 let mut weights = Vec::new();
                 for child in &node.contents {
-                    if let Some(widget) = render_node(child, activate, depth + 1, budget) {
+                    let w = child_weight(child);
+                    let child_avail = if let Some(explicit_w) = length(&child.width) {
+                        explicit_w.max(16)
+                    } else if w > 0 {
+                        ((remaining as f64) * (w as f64) / (total_flex as f64))
+                            .round()
+                            .clamp(40.0, inner_width as f64) as i32
+                    } else {
+                        inner_width
+                    };
+                    if let Some(widget) =
+                        render_node(child, activate, on_image, child_avail, depth + 1, budget)
+                    {
                         if let Some(margin) = length(&child.margin) {
                             widget.set_margin_top(0);
                             widget.set_margin_start(margin);
@@ -269,23 +427,17 @@ fn render_node(
                             "center" => gtk::Align::Center,
                             "flex-end" => gtk::Align::End,
                             "flex-start" => gtk::Align::Start,
+                            _ if child.kind == Kind::Icon => gtk::Align::Center,
                             _ => gtk::Align::Fill,
                         });
-                        weights.push(if !child.width.is_empty() {
-                            0
-                        } else {
-                            child.flex.unwrap_or(1).clamp(0, 100)
-                        });
+                        weights.push(w);
                         row.append(&widget);
                     }
                 }
                 let manager: FlexRowLayout = glib::Object::new();
                 use glib::subclass::types::ObjectSubclassIsExt;
                 *manager.imp().weights.borrow_mut() = weights;
-                manager
-                    .imp()
-                    .spacing
-                    .set(length(&node.spacing).unwrap_or(0));
+                manager.imp().spacing.set(spacing_px);
                 row.set_layout_manager(Some(manager));
                 row.upcast()
             } else {
@@ -297,13 +449,18 @@ fn render_node(
                     column.append(&gtk::Label::new(Some(&node.text)));
                 }
                 for child in &node.contents {
-                    if let Some(widget) = render_node(child, activate, depth + 1, budget) {
-                        widget.set_halign(match node.align_items.as_str() {
-                            "center" => gtk::Align::Center,
-                            "flex-end" => gtk::Align::End,
-                            "flex-start" => gtk::Align::Start,
-                            _ => gtk::Align::Fill,
-                        });
+                    if let Some(widget) =
+                        render_node(child, activate, on_image, inner_width, depth + 1, budget)
+                    {
+                        match node.align_items.as_str() {
+                            "center" => widget.set_halign(gtk::Align::Center),
+                            "flex-end" => widget.set_halign(gtk::Align::End),
+                            "flex-start" => widget.set_halign(gtk::Align::Start),
+                            _ if !matches!(child.kind, Kind::Image | Kind::Icon) => {
+                                widget.set_halign(gtk::Align::Fill);
+                            }
+                            _ => {}
+                        }
                         column.append(&widget);
                     }
                 }
@@ -374,6 +531,66 @@ fn bubble_width(size: &str) -> i32 {
         "kilo" => 260,
         "giga" => 360,
         _ => 320,
+    }
+}
+
+fn parse_aspect_ratio(value: &str) -> f64 {
+    let Some((w, h)) = value.trim().split_once(':') else {
+        return 1.0;
+    };
+    let (Ok(w), Ok(h)) = (w.trim().parse::<f64>(), h.trim().parse::<f64>()) else {
+        return 1.0;
+    };
+    if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+        return 1.0;
+    }
+    (w / h).clamp(0.1, 10.0)
+}
+
+fn icon_size(value: &str) -> i32 {
+    match value {
+        "xxs" => 11,
+        "xs" => 13,
+        "sm" => 14,
+        "md" => 16,
+        "lg" => 19,
+        "xl" => 22,
+        "xxl" => 29,
+        "3xl" => 35,
+        "4xl" => 48,
+        "5xl" => 74,
+        _ => length(value).map(|px| px.clamp(8, 128)).unwrap_or(16),
+    }
+}
+
+fn image_width(value: &str, avail_width: i32) -> (i32, bool) {
+    let max_w = avail_width.max(40);
+    match value {
+        "full" => (max_w, true),
+        "xxs" => (40.min(max_w), false),
+        "xs" => (60.min(max_w), false),
+        "sm" => (80.min(max_w), false),
+        "md" => (100.min(max_w), false),
+        "lg" => (120.min(max_w), false),
+        "xl" => (140.min(max_w), false),
+        "xxl" => (160.min(max_w), false),
+        "3xl" => (180.min(max_w), false),
+        "4xl" => (200.min(max_w), false),
+        "5xl" => (220.min(max_w), false),
+        _ => {
+            if let Some(pct) = value
+                .strip_suffix('%')
+                .and_then(|s| s.parse::<f64>().ok())
+                .filter(|n| n.is_finite() && *n > 0.0)
+            {
+                let px = ((max_w as f64) * pct / 100.0).round() as i32;
+                return (px.clamp(16, max_w), false);
+            }
+            if let Some(px) = length(value) {
+                return (px.clamp(16, max_w), false);
+            }
+            (100.min(max_w), false)
+        }
     }
 }
 
@@ -627,6 +844,68 @@ mod row_layout {
 
 glib::wrapper! {
     pub struct FlexRowLayout(ObjectSubclass<row_layout::FlexRowLayout>) @extends gtk::LayoutManager;
+}
+
+mod media_layout {
+    use gtk::prelude::*;
+    use gtk::subclass::prelude::*;
+    use std::cell::Cell;
+
+    #[derive(Default)]
+    pub struct FlexMediaLayout {
+        pub width: Cell<i32>,
+        pub height: Cell<i32>,
+        pub is_full: Cell<bool>,
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for FlexMediaLayout {
+        const NAME: &'static str = "LineFlexMediaLayout";
+        type Type = super::FlexMediaLayout;
+        type ParentType = gtk::LayoutManager;
+    }
+    impl ObjectImpl for FlexMediaLayout {}
+
+    impl LayoutManagerImpl for FlexMediaLayout {
+        fn measure(
+            &self,
+            widget: &gtk::Widget,
+            orientation: gtk::Orientation,
+            for_size: i32,
+        ) -> (i32, i32, i32, i32) {
+            if let Some(child) = widget.first_child()
+                && child.should_layout()
+            {
+                let _ = child.measure(orientation, for_size);
+            }
+            match orientation {
+                gtk::Orientation::Horizontal => {
+                    let w = self.width.get().max(1);
+                    let min = if self.is_full.get() { 0 } else { w };
+                    (min, w, -1, -1)
+                }
+                gtk::Orientation::Vertical => {
+                    let h = self.height.get().max(1);
+                    (h, h, -1, -1)
+                }
+                _ => (0, 0, -1, -1),
+            }
+        }
+
+        fn allocate(&self, widget: &gtk::Widget, width: i32, height: i32, baseline: i32) {
+            let mut child = widget.first_child();
+            while let Some(current) = child {
+                child = current.next_sibling();
+                if current.should_layout() {
+                    current.allocate(width, height, baseline, None);
+                }
+            }
+        }
+    }
+}
+
+glib::wrapper! {
+    pub struct FlexMediaLayout(ObjectSubclass<media_layout::FlexMediaLayout>) @extends gtk::LayoutManager;
 }
 
 #[cfg(test)]

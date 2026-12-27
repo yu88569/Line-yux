@@ -936,6 +936,20 @@ fn read_loop<R: std::io::Read>(
                                 .unwrap_or_default()
                                 .to_string(),
                         },
+                        "flex_image_ready" => ProtocolEvent::FlexImageReady {
+                            url: resp
+                                .extra
+                                .get("url")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or_default()
+                                .to_string(),
+                            path: resp
+                                .extra
+                                .get("path")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or_default()
+                                .to_string(),
+                        },
                         "progress" => ProtocolEvent::Progress {
                             scope: resp
                                 .extra
@@ -1292,6 +1306,20 @@ mod login_tests {
                 chat_mid,
                 message_id,
             } if chat_mid == "u-peer" && message_id == "999888"
+        ));
+    }
+
+    #[test]
+    fn reader_parses_flex_image_ready_event() {
+        let (tx, rx) = async_channel::bounded(4);
+        let pending = Arc::new(Mutex::new(HashSet::new()));
+        let generation = Arc::new(AtomicU64::new(1));
+        let input = "{\"event\":\"flex_image_ready\",\"url\":\"https://example.com/a.png\",\"path\":\"/tmp/a.png\"}\n";
+        read_loop(input.as_bytes(), tx, pending, generation, 1);
+        assert!(matches!(
+            rx.try_recv().unwrap().1,
+            ProtocolEvent::FlexImageReady { url, path }
+                if url == "https://example.com/a.png" && path == "/tmp/a.png"
         ));
     }
 }

@@ -1522,6 +1522,178 @@ fn gtk_flex_chat_integration() {
 }
 
 #[test]
+#[ignore = "requires a GTK display"]
+fn gtk_flex_images_and_icons_load_via_flex_image_ready_and_preserve_icon_width() {
+    let (temp, _, _app, state) = chat_fixture("flex-images", "dev.linegtk.FlexImagesIconsFixture");
+    *state.session_ready.borrow_mut() = true;
+    let peer = "u11111111111111111111111111111111";
+    *state.current_chat.borrow_mut() = Some(peer.into());
+    state.stack.set_visible_child_name("shell");
+    state.msg_stack.set_visible_child_name("list");
+
+    let hero_path = temp.join("hero.png");
+    let icon_path = temp.join("icon.png");
+    image::RgbImage::from_pixel(120, 40, image::Rgb([12, 107, 92]))
+        .save(&hero_path)
+        .unwrap();
+    image::RgbImage::from_pixel(64, 64, image::Rgb([50, 103, 233]))
+        .save(&icon_path)
+        .unwrap();
+
+    let hero_url = "https://example.test/flex/hero-banner.png";
+    let icon_url = "https://example.test/flex/calendar-icon.png";
+    let contents = serde_json::json!({
+        "type": "bubble",
+        "size": "giga",
+        "hero": {
+            "type": "image",
+            "url": hero_url,
+            "size": "full",
+            "aspectRatio": "3:1",
+            "aspectMode": "cover"
+        },
+        "body": {
+            "type": "box",
+            "layout": "vertical",
+            "spacing": "md",
+            "contents": [
+                {
+                    "type": "box",
+                    "layout": "horizontal",
+                    "spacing": "sm",
+                    "contents": [
+                        {
+                            "type": "icon",
+                            "url": icon_url,
+                            "size": "19px"
+                        },
+                        {
+                            "type": "text",
+                            "text": "วันที่",
+                            "flex": 2,
+                            "size": "sm",
+                            "color": "#6d7f7b",
+                            "wrap": true
+                        },
+                        {
+                            "type": "text",
+                            "text": "ศุกร์ 30 ตุลาคม 2569",
+                            "flex": 5,
+                            "size": "sm",
+                            "wrap": true
+                        }
+                    ]
+                }
+            ]
+        }
+    });
+
+    let incoming: MessageInfo = serde_json::from_value(serde_json::json!({
+        "id": "flex-img-1",
+        "from": peer,
+        "contentType": "FLEX",
+        "flex": {
+            "altText": "Appointment",
+            "contents": contents
+        }
+    }))
+    .unwrap();
+
+    append_message(&state, &incoming, false);
+    state.window.present();
+    wait_for(|| {
+        descendants(state.conversation.upcast_ref())
+            .iter()
+            .any(|w| w.has_css_class("line-bubble-flex") && w.is_mapped())
+    });
+    wait_for_frame(&state);
+
+    let bubble = descendants(state.conversation.upcast_ref())
+        .into_iter()
+        .find(|w| w.has_css_class("line-bubble-flex"))
+        .unwrap();
+    let card = bubble.first_child().unwrap();
+    let hero_widget = card.first_child().unwrap();
+    let hero_bounds = hero_widget.compute_bounds(&card).unwrap();
+    assert!(
+        hero_bounds.x().abs() < 1.0 && (hero_bounds.width() - card.width() as f32).abs() < 1.0,
+        "hero image should be full-bleed with no 20px padding (hero={hero_bounds:?}, card_w={})",
+        card.width()
+    );
+
+    let pictures: Vec<gtk::Picture> = descendants(&card)
+        .into_iter()
+        .filter_map(|w| w.downcast::<gtk::Picture>().ok())
+        .collect();
+    assert_eq!(
+        pictures.len(),
+        2,
+        "expected hero image and body icon pictures"
+    );
+    for pic in &pictures {
+        assert!(
+            pic.paintable().is_none(),
+            "picture should start empty before FlexImageReady"
+        );
+        let stack = pic
+            .parent()
+            .unwrap()
+            .downcast::<gtk::Stack>()
+            .expect("picture parent must be gtk::Stack");
+        assert_eq!(
+            stack.visible_child_name().as_deref(),
+            Some("placeholder"),
+            "placeholder should be visible before FlexImageReady"
+        );
+    }
+
+    let icon_pic = &pictures[1];
+    let icon_stack = icon_pic.parent().unwrap();
+    let icon_box = icon_stack.parent().unwrap();
+    assert!(
+        icon_box.width() > 0 && icon_box.width() <= 30,
+        "icon widget must stay compact in horizontal row, got {}px",
+        icon_box.width()
+    );
+
+    handle_event(
+        &state,
+        ProtocolEvent::FlexImageReady {
+            url: hero_url.into(),
+            path: hero_path.to_string_lossy().into_owned(),
+        },
+    );
+    handle_event(
+        &state,
+        ProtocolEvent::FlexImageReady {
+            url: icon_url.into(),
+            path: icon_path.to_string_lossy().into_owned(),
+        },
+    );
+
+    wait_for(|| pictures.iter().all(|pic| pic.paintable().is_some()));
+    wait_for_frame(&state);
+
+    for pic in &pictures {
+        assert!(pic.paintable().is_some());
+        let stack = pic
+            .parent()
+            .unwrap()
+            .downcast::<gtk::Stack>()
+            .expect("picture parent must be gtk::Stack");
+        assert_eq!(stack.visible_child_name().as_deref(), Some("image"));
+    }
+    assert!(
+        icon_box.width() > 0 && icon_box.width() <= 30,
+        "icon widget must remain compact after texture load, got {}px",
+        icon_box.width()
+    );
+
+    state.window.close();
+    let _ = std::fs::remove_dir_all(temp);
+}
+
+#[test]
 #[ignore = "requires GTK display"]
 fn gtk_history_prepend_keeps_reading_anchor_and_live_rows() {
     let (temp, _, _app, state) = chat_fixture("history", "dev.linegtk.HistoryFixture");

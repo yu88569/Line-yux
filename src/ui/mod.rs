@@ -319,6 +319,8 @@ fn build_state_with_config(
         msg_list_fp: Rc::new(RefCell::new(None)),
         notif_pending: Rc::new(RefCell::new(HashMap::new())),
         media_ready_paths: Rc::new(RefCell::new(HashMap::new())),
+        flex_image_paths: Rc::new(RefCell::new(HashMap::new())),
+        flex_image_slots: Rc::new(RefCell::new(HashMap::new())),
         saved_attachments,
         saved_attachment_buttons: Rc::new(RefCell::new(HashMap::new())),
         chat_media: Rc::new(RefCell::new(Vec::new())),
@@ -1770,6 +1772,8 @@ fn wire_actions(state: &AppState) {
                     s2.read_upto.borrow_mut().clear();
                     s2.sender_avatars.borrow_mut().clear_all();
                     s2.media_ready_paths.borrow_mut().clear();
+                    s2.flex_image_paths.borrow_mut().clear();
+                    s2.flex_image_slots.borrow_mut().clear();
                     login::show_qr_stage(&s2.login);
                     s2.stack.set_visible_child_name("login");
                     s2.login.hint.set_text(&crate::i18n::t("logged_out_hint"));
@@ -1825,6 +1829,8 @@ fn wire_actions(state: &AppState) {
                     s2.read_upto.borrow_mut().clear();
                     s2.sender_avatars.borrow_mut().clear_all();
                     s2.media_ready_paths.borrow_mut().clear();
+                    s2.flex_image_paths.borrow_mut().clear();
+                    s2.flex_image_slots.borrow_mut().clear();
                     close_active_call_ui(&s2);
                     *s2.pending_call_peer.borrow_mut() = None;
                     *s2.active_call_peer.borrow_mut() = None;

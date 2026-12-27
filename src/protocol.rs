@@ -75,6 +75,8 @@ pub struct FlexInfo {
     pub texts: Vec<String>,
     #[serde(default)]
     pub actions: Vec<FlexAction>,
+    #[serde(default)]
+    pub images: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -448,6 +450,10 @@ pub enum ProtocolEvent {
     MediaFailed {
         chat_mid: String,
         message_id: String,
+    },
+    FlexImageReady {
+        url: String,
+        path: String,
     },
     Progress {
         scope: String,

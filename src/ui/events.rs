@@ -497,6 +497,21 @@ pub(super) fn handle_event(state: &AppState, ev: ProtocolEvent) {
             }
             mark_media_failed(state, &message_id);
         }
+        ProtocolEvent::FlexImageReady { url, path } => {
+            if url.is_empty() || path.is_empty() || !std::path::Path::new(&path).exists() {
+                return;
+            }
+            state
+                .flex_image_paths
+                .borrow_mut()
+                .insert(url.clone(), path.clone());
+            let slots = state.flex_image_slots.borrow_mut().remove(&url);
+            for (weak, max_px) in slots.unwrap_or_default() {
+                if let Some(picture) = weak.upgrade() {
+                    attach_texture_async(picture, path.clone(), max_px);
+                }
+            }
+        }
         ProtocolEvent::Progress {
             scope,
             chat_mid,

@@ -17,6 +17,91 @@ fn style_values_cannot_inject_css() {
 }
 
 #[test]
+fn parses_aspect_ratios_with_bounds_and_defaults() {
+    assert!((parse_aspect_ratio("3:1") - 3.0).abs() < 1e-6);
+    assert!((parse_aspect_ratio("10:9") - (10.0 / 9.0)).abs() < 1e-6);
+    assert!((parse_aspect_ratio("1.54:1") - 1.54).abs() < 1e-6);
+    assert!((parse_aspect_ratio("260:328") - (260.0 / 328.0)).abs() < 1e-6);
+    assert!((parse_aspect_ratio("100:1") - 10.0).abs() < 1e-6);
+    assert!((parse_aspect_ratio("1:100") - 0.1).abs() < 1e-6);
+    for invalid in ["", "3", "0:1", "1:0", "-3:1", "NaN:1", "inf:1", "a:b"] {
+        assert_eq!(parse_aspect_ratio(invalid), 1.0, "invalid: {invalid}");
+    }
+}
+
+#[test]
+fn resolves_icon_sizes() {
+    for (token, expected) in [
+        ("xxs", 11),
+        ("xs", 13),
+        ("sm", 14),
+        ("md", 16),
+        ("lg", 19),
+        ("xl", 22),
+        ("xxl", 29),
+        ("3xl", 35),
+        ("4xl", 48),
+        ("5xl", 74),
+        ("19px", 19),
+        ("2px", 8),
+        ("300px", 128),
+        ("", 16),
+        ("unknown", 16),
+    ] {
+        assert_eq!(icon_size(token), expected, "icon size: {token}");
+    }
+}
+
+#[test]
+fn resolves_image_widths() {
+    assert_eq!(image_width("full", 320), (320, true));
+    assert_eq!(image_width("full", 20), (40, true));
+    assert_eq!(image_width("xxs", 320), (40, false));
+    assert_eq!(image_width("md", 320), (100, false));
+    assert_eq!(image_width("5xl", 320), (220, false));
+    assert_eq!(image_width("5xl", 150), (150, false));
+    assert_eq!(image_width("50%", 320), (160, false));
+    assert_eq!(image_width("1%", 320), (16, false));
+    assert_eq!(image_width("150%", 320), (320, false));
+    assert_eq!(image_width("60px", 320), (60, false));
+    assert_eq!(image_width("170px", 320), (170, false));
+    assert_eq!(image_width("500px", 320), (320, false));
+    assert_eq!(image_width("4px", 320), (16, false));
+    assert_eq!(image_width("", 320), (100, false));
+    assert_eq!(image_width("", 80), (80, false));
+    assert_eq!(image_width("bogus", 320), (100, false));
+}
+
+#[test]
+fn deserializes_image_and_icon_node_fields() {
+    let image: Node = serde_json::from_value(json!({
+        "type": "image",
+        "url": "https://example.com/hero.png",
+        "size": "full",
+        "aspectRatio": "3:1",
+        "aspectMode": "cover"
+    }))
+    .unwrap();
+    assert!(image.kind == Kind::Image);
+    assert_eq!(image.url, "https://example.com/hero.png");
+    assert_eq!(image.size, "full");
+    assert_eq!(image.aspect_ratio, "3:1");
+    assert_eq!(image.aspect_mode, "cover");
+
+    let icon: Node = serde_json::from_value(json!({
+        "type": "icon",
+        "url": "https://example.com/icon.png",
+        "size": "19px",
+        "aspectRatio": "1:1"
+    }))
+    .unwrap();
+    assert!(icon.kind == Kind::Icon);
+    assert_eq!(icon.url, "https://example.com/icon.png");
+    assert_eq!(icon.size, "19px");
+    assert_eq!(icon.aspect_ratio, "1:1");
+}
+
+#[test]
 #[ignore = "requires a GTK display"]
 fn gtk_flex_appointment_snapshot() {
     libadwaita::init().unwrap();
@@ -58,9 +143,11 @@ fn gtk_flex_appointment_snapshot() {
     };
     let clicked = Rc::new(std::cell::RefCell::new(Vec::new()));
     let actions = clicked.clone();
+    let noop_image: ImageAttach = Rc::new(|_, _, _| {});
     let widget = render(
         &fixture,
         Rc::new(move |action| actions.borrow_mut().push(action)),
+        noop_image.clone(),
     )
     .unwrap();
     let window = gtk::Window::builder()
@@ -91,6 +178,7 @@ fn gtk_flex_appointment_snapshot() {
     let action_widget = render(
         &action,
         Rc::new(move |action| actions.borrow_mut().push(action)),
+        noop_image,
     )
     .unwrap();
     let button = action_widget

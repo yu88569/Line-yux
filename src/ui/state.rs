@@ -24,6 +24,7 @@ pub(super) struct VoicePlayback {
 }
 
 pub(super) type MessageListFingerprint = (String, usize, String, String);
+pub(super) type FlexImageSlots = HashMap<String, Vec<(glib::WeakRef<gtk::Picture>, i32)>>;
 
 #[derive(Clone)]
 pub(super) struct AppState {
@@ -183,6 +184,8 @@ pub(super) struct AppState {
     pub saved_attachments: Rc<RefCell<super::downloads::SavedAttachments>>,
     pub saved_attachment_buttons: Rc<RefCell<HashMap<String, Vec<glib::WeakRef<gtk::Button>>>>>,
     pub media_ready_paths: Rc<RefCell<HashMap<String, String>>>,
+    pub flex_image_paths: Rc<RefCell<HashMap<String, String>>>,
+    pub flex_image_slots: Rc<RefCell<FlexImageSlots>>,
     pub chat_media: Rc<RefCell<Vec<MessageInfo>>>,
     pub chat_media_viewers: Rc<RefCell<Vec<super::chat_media_viewer::ChatMediaViewer>>>,
     pub note_windows: Rc<RefCell<Vec<Rc<super::notes::NotesSession>>>>,
