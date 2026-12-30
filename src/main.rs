@@ -35,25 +35,9 @@ fn main() -> Result<()> {
         .with_ansi(false)
         .init();
 
-    // Prefer GPU video decoders (NVDEC / Vulkan / VA-API) for GtkVideo / GStreamer.
-    prefer_gstreamer_hw_decoders();
-
     let repo_root = discover_repo_root()?;
     tracing::info!(?repo_root, ?data_dir, "starting LINE GTK");
     ui::run(repo_root, data_dir)
-}
-
-fn prefer_gstreamer_hw_decoders() {
-    const RANK: &str = "\
-nvh264dec:MAX,nvh265dec:MAX,nvav1dec:MAX,nvvp9dec:MAX,nvvp8dec:MAX,\
-vulkanh264dec:MAX,vulkanh265dec:MAX,vulkanav1dec:MAX,vulkanvp9dec:MAX,\
-vah264dec:MAX,vah265dec:MAX,vavp9dec:MAX,vaav1dec:MAX";
-    if env::var_os("GST_PLUGIN_FEATURE_RANK").is_none() {
-        // SAFETY: process startup, before GTK/GStreamer init.
-        unsafe {
-            env::set_var("GST_PLUGIN_FEATURE_RANK", RANK);
-        }
-    }
 }
 
 fn discover_repo_root() -> Result<PathBuf> {

@@ -27,6 +27,7 @@ Unofficial native LINE client for Linux. GTK4 / Libadwaita UI with a Deno protoc
 | GTK4 + Libadwaita | `pacman -S gtk4 libadwaita` |
 | Deno | Build-time protocol compiler; source-tree runs use `deno` or `DENO` |
 | ffmpeg / ffprobe | voice record, video thumbs |
+| GStreamer plugins | `pacman -S gst-plugins-good gst-libav` for MP4 video and audio playback in chat |
 | grim + slurp (optional) | screen area capture on supported Wayland compositors |
 | Optional | `pdftoppm`, `pdftotext` for PDF preview |
 

@@ -960,23 +960,6 @@ mod tests {
             "1 / 3"
         );
 
-        viewer_win.close();
-        drain();
-        assert_eq!(state.chat_media_viewers.borrow().len(), 0);
-        open_chat_media_viewer(&state, &msg0);
-        drain();
-        let viewer = state.chat_media_viewers.borrow().last().unwrap().clone();
-        let viewer_win = viewer.window();
-        assert_eq!(
-            label_containing(viewer_win.upcast_ref(), "1 / 3").text(),
-            "1 / 3"
-        );
-        assert!(
-            !requests(&log)
-                .iter()
-                .any(|r| r["params"]["messageId"] == "msg-0")
-        );
-
         let find_download = |msg_id: &str, min_id: u64| {
             wait_for(|| {
                 requests(&log).iter().any(|r| {
@@ -995,6 +978,25 @@ mod tests {
                 .unwrap()
         };
 
+        // Each viewer prefetches msg-1. Only the second request can populate the reopened viewer.
+        let closed_id = find_download("msg-1", 0)["id"].as_u64().unwrap();
+        viewer_win.close();
+        drain();
+        assert_eq!(state.chat_media_viewers.borrow().len(), 0);
+        open_chat_media_viewer(&state, &msg0);
+        drain();
+        let viewer = state.chat_media_viewers.borrow().last().unwrap().clone();
+        let viewer_win = viewer.window();
+        assert_eq!(
+            label_containing(viewer_win.upcast_ref(), "1 / 3").text(),
+            "1 / 3"
+        );
+        assert!(
+            !requests(&log)
+                .iter()
+                .any(|r| r["params"]["messageId"] == "msg-0")
+        );
+
         assert!(press(
             &viewer_win,
             gdk::Key::Right,
@@ -1005,7 +1007,7 @@ mod tests {
             label_containing(viewer_win.upcast_ref(), "2 / 3").text(),
             "2 / 3"
         );
-        let req1 = find_download("msg-1", 0);
+        let req1 = find_download("msg-1", closed_id + 1);
         assert_eq!(req1["params"]["chatMid"], "chat-alpha");
         let id1 = req1["id"].as_u64().unwrap();
 
@@ -1050,7 +1052,7 @@ mod tests {
         assert_eq!(
             requests(&log)
                 .iter()
-                .filter(|r| r["params"]["messageId"] == "msg-1")
+                .filter(|r| r["params"]["messageId"] == "msg-1" && r["id"] != closed_id)
                 .count(),
             1
         );
